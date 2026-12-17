@@ -18,6 +18,9 @@
 //!
 //! When no command fires, the input is returned exactly as given (whitespace
 //! included) and `Output::changed` is false.
+//!
+//! Session mode pastes one utterance after another; `utterance_separator`
+//! says what goes between them.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -88,6 +91,25 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("newline", Cmd::Line),
     ("bullet point", Cmd::Bullet),
 ];
+
+/// What to paste before `next` when it follows `prev` in a hands-free
+/// session. `prev` is the text pasted since the last submit ("" at the start of
+/// a session or right after one). Returns one space between utterances, except:
+/// nothing at the start, around an existing newline or space, or when `next`
+/// is empty; a newline when `next` starts a bullet item, so the item gets its
+/// own line as it would inside one utterance.
+pub fn utterance_separator(prev: &str, next: &str, cfg: &Config) -> &'static str {
+    if prev.is_empty() || next.is_empty() || prev.ends_with('\n') {
+        return "";
+    }
+    if !cfg.bullet_marker.is_empty() && next.starts_with(cfg.bullet_marker.as_str()) {
+        return "\n";
+    }
+    if prev.ends_with(char::is_whitespace) || next.starts_with(char::is_whitespace) {
+        return "";
+    }
+    " "
+}
 
 pub fn process(input: &str, cfg: &Config) -> Output {
     let (rest, control) = if cfg.enable_control {

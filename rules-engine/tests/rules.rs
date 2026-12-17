@@ -1,4 +1,4 @@
-use voice_rules::{process, Config};
+use voice_rules::{process, utterance_separator, Config};
 
 fn t(input: &str) -> (String, bool) {
     let o = process(input, &Config::default());
@@ -169,3 +169,33 @@ const STOP: Option<Control> = Some(Control::StopListening);
     let o = process("Thanks. Stop listening.", &c);
     assert_eq!((o.text.as_str(), o.control), ("Thanks. Stop listening.", None));
 }
+
+// Spacing between session utterances (owner decision 9).
+fn sep(prev: &str, next: &str) -> &'static str { utterance_separator(prev, next, &Config::default()) }
+#[test] fn separator_one_space_between_utterances() { assert_eq!(sep("Hello there.", "How are you?"), " "); }
+#[test] fn separator_nothing_at_session_start() { assert_eq!(sep("", "Hello."), ""); }
+#[test] fn separator_nothing_after_newline() {
+    assert_eq!(sep("First line\n", "second"), "");
+    assert_eq!(sep("Para.\n\n", "Next."), "");
+}
+#[test] fn separator_nothing_before_newline() { assert_eq!(sep("Hello.", "\nNext line"), ""); }
+#[test] fn separator_bullet_starts_its_own_line() {
+    assert_eq!(sep("Shopping list:", "- milk"), "\n");
+    assert_eq!(sep("- milk", "- eggs"), "\n");
+    assert_eq!(sep("Shopping list:\n", "- milk"), "");
+}
+#[test] fn separator_matches_engine_bullet_output() {
+    // What the engine pastes for a spoken "bullet point" utterance.
+    let next = process("bullet point eggs", &Config::default()).text;
+    assert_eq!(sep("- milk", &next), "\n");
+}
+#[test] fn separator_custom_bullet_marker() {
+    let c = Config { bullet_marker: "* ".into(), ..Config::default() };
+    assert_eq!(utterance_separator("a", "* b", &c), "\n");
+    assert_eq!(utterance_separator("a", "- b", &c), " ");
+}
+#[test] fn separator_no_double_space() {
+    assert_eq!(sep("Hello. ", "World."), "");
+    assert_eq!(sep("Hello.", " World."), "");
+}
+#[test] fn separator_nothing_for_empty_next() { assert_eq!(sep("Hello.", ""), ""); }
