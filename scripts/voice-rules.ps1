@@ -6,8 +6,8 @@
   Sets settings.voice_rules_enabled in %APPDATA%\com.pais.handy\settings_store.json.
   Handy must not be running (it would overwrite the file). Makes a timestamped
   backup first, keeps every other key, and writes UTF-8 without a BOM.
-  Fails without changing anything if settings.voice_rules_enabled is missing:
-  the voice-layer build of Handy writes it, the stock release does not.
+  Stock Handy never writes settings.voice_rules_enabled. If it is missing,
+  -On adds it (Handy reads a missing key as false) and -Off changes nothing.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -On
@@ -58,20 +58,24 @@ $settings = $doc.settings
 if ($null -eq $settings -or $settings -isnot [System.Management.Automation.PSCustomObject]) {
     throw "'settings' in $SettingsPath is not a JSON object. Nothing changed."
 }
-if (-not ($settings.PSObject.Properties.Name -contains 'voice_rules_enabled')) {
-    throw ("Key path 'settings.voice_rules_enabled' not found in $SettingsPath. Nothing changed.`n" +
-        "Only the voice-layer build of Handy writes this key. Start that build once, change any " +
-        "setting in its window (so Handy saves its settings), quit it from the tray, then run this again.")
-}
-$before = $settings.voice_rules_enabled
-if ($before -isnot [bool]) {
-    throw "settings.voice_rules_enabled is '$before', not true/false. Nothing changed."
-}
-
-Write-Host "voice_rules_enabled before: $($before.ToString().ToLower())"
-if ($before -eq $want) {
-    Write-Host "voice_rules_enabled after:  $($want.ToString().ToLower()) (already set, file not modified)"
-    return
+$hasKey = $settings.PSObject.Properties.Name -contains 'voice_rules_enabled'
+if ($hasKey) {
+    $before = $settings.voice_rules_enabled
+    if ($before -isnot [bool]) {
+        throw "settings.voice_rules_enabled is '$before', not true/false. Nothing changed."
+    }
+    Write-Host "voice_rules_enabled before: $($before.ToString().ToLower())"
+    if ($before -eq $want) {
+        Write-Host "voice_rules_enabled after:  $($want.ToString().ToLower()) (already set, file not modified)"
+        return
+    }
+} else {
+    # Stock Handy never writes this key; a missing key means off.
+    Write-Host "voice_rules_enabled before: (missing, which Handy reads as false)"
+    if (-not $want) {
+        Write-Host "voice_rules_enabled after:  false (already off: key missing, file not modified)"
+        return
+    }
 }
 
 # 3. Back up, then write.
@@ -79,7 +83,11 @@ $backup = "$SettingsPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 Copy-Item -LiteralPath $SettingsPath -Destination $backup
 Write-Host "Backup: $backup"
 
-$settings.voice_rules_enabled = $want
+if ($hasKey) {
+    $settings.voice_rules_enabled = $want
+} else {
+    $settings | Add-Member -NotePropertyName 'voice_rules_enabled' -NotePropertyValue $want
+}
 $json = ConvertTo-Json -InputObject $doc -Depth 100
 
 # Re-read what is about to be written: it must still parse and hold the new value.
@@ -89,6 +97,9 @@ if ($check.settings.voice_rules_enabled -ne $want) {
 }
 
 [System.IO.File]::WriteAllText($SettingsPath, $json, $utf8NoBom)
+if (-not $hasKey) {
+    Write-Host "Added missing key settings.voice_rules_enabled = true"
+}
 
 # 4. Report the value as read back from disk.
 $after = ([System.IO.File]::ReadAllText($SettingsPath, $utf8NoBom) | ConvertFrom-Json).settings.voice_rules_enabled

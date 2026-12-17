@@ -1,6 +1,6 @@
 # Manual test plan — voice rules (first real run)
 
-Setup: quit Handy (tray -> Quit), run `scripts\voice-rules.ps1 -On`, then `bun tauri dev` in handy-upstream.
+Setup: quit Handy (tray -> Quit), run `powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -On`, then `bun tauri dev` in handy-upstream.
 Toggle: Left Ctrl + Left Shift. Speak naturally; pause briefly before command words.
 SAFETY: for send tests use a WhatsApp chat with YOURSELF ("Message yourself"), never a real contact.
 
