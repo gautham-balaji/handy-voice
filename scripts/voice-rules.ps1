@@ -1,18 +1,26 @@
 <#
 .SYNOPSIS
-  Turns the handy-voice rules on or off in Handy's settings file.
+  Turns the handy-voice rules, or hands-free session mode, on or off in
+  Handy's settings file.
 
 .DESCRIPTION
-  Sets settings.voice_rules_enabled in %APPDATA%\com.pais.handy\settings_store.json.
+  Sets settings.voice_rules_enabled (or, with -Session,
+  settings.session_mode_enabled) in %APPDATA%\com.pais.handy\settings_store.json.
   Handy must not be running (it would overwrite the file). Makes a timestamped
   backup first, keeps every other key, and writes UTF-8 without a BOM.
-  Stock Handy never writes settings.voice_rules_enabled. If it is missing,
-  -On adds it (Handy reads a missing key as false) and -Off changes nothing.
+  Stock Handy never writes either key. If it is missing, -On adds it (Handy
+  reads a missing key as false) and -Off changes nothing.
+  Session mode only starts with Toggle activation; -Session -On warns (and
+  changes nothing else) when activation is set to something else.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -On
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -Off
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -Session -On
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -Session -Off
 #>
 [CmdletBinding()]
 param(
@@ -22,6 +30,9 @@ param(
     [Parameter(Mandatory = $true, ParameterSetName = 'Off')]
     [switch]$Off,
 
+    # Flip session_mode_enabled instead of voice_rules_enabled.
+    [switch]$Session,
+
     # Settings file to edit. Defaults to Handy's; override only for testing.
     [string]$SettingsPath = (Join-Path $env:APPDATA 'com.pais.handy\settings_store.json')
 )
@@ -30,6 +41,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $want = [bool]$On
+$key = if ($Session) { 'session_mode_enabled' } else { 'voice_rules_enabled' }
 
 # 1. Handy rewrites this file while running, so refuse instead of racing it.
 $running = @(Get-Process -Name 'handy' -ErrorAction SilentlyContinue)
@@ -58,22 +70,35 @@ $settings = $doc.settings
 if ($null -eq $settings -or $settings -isnot [System.Management.Automation.PSCustomObject]) {
     throw "'settings' in $SettingsPath is not a JSON object. Nothing changed."
 }
-$hasKey = $settings.PSObject.Properties.Name -contains 'voice_rules_enabled'
-if ($hasKey) {
-    $before = $settings.voice_rules_enabled
-    if ($before -isnot [bool]) {
-        throw "settings.voice_rules_enabled is '$before', not true/false. Nothing changed."
+# Session mode only starts with Toggle activation. Only a warning: this
+# script never changes any key but $key.
+if ($Session -and $want) {
+    $activation = if ($settings.PSObject.Properties.Name -contains 'shortcut_activation') {
+        $settings.shortcut_activation
+    } else {
+        '(missing, which Handy reads as hold_or_toggle)'
     }
-    Write-Host "voice_rules_enabled before: $($before.ToString().ToLower())"
+    if ($activation -ne 'toggle') {
+        Write-Warning "Activation is $activation. Session mode starts only with Toggle: set it in Handy's settings, then use the hotkey."
+    }
+}
+
+$hasKey = $settings.PSObject.Properties.Name -contains $key
+if ($hasKey) {
+    $before = $settings.$key
+    if ($before -isnot [bool]) {
+        throw "settings.$key is '$before', not true/false. Nothing changed."
+    }
+    Write-Host "$key before: $($before.ToString().ToLower())"
     if ($before -eq $want) {
-        Write-Host "voice_rules_enabled after:  $($want.ToString().ToLower()) (already set, file not modified)"
+        Write-Host "$key after:  $($want.ToString().ToLower()) (already set, file not modified)"
         return
     }
 } else {
     # Stock Handy never writes this key; a missing key means off.
-    Write-Host "voice_rules_enabled before: (missing, which Handy reads as false)"
+    Write-Host "$key before: (missing, which Handy reads as false)"
     if (-not $want) {
-        Write-Host "voice_rules_enabled after:  false (already off: key missing, file not modified)"
+        Write-Host "$key after:  false (already off: key missing, file not modified)"
         return
     }
 }
@@ -84,23 +109,23 @@ Copy-Item -LiteralPath $SettingsPath -Destination $backup
 Write-Host "Backup: $backup"
 
 if ($hasKey) {
-    $settings.voice_rules_enabled = $want
+    $settings.$key = $want
 } else {
-    $settings | Add-Member -NotePropertyName 'voice_rules_enabled' -NotePropertyValue $want
+    $settings | Add-Member -NotePropertyName $key -NotePropertyValue $want
 }
 $json = ConvertTo-Json -InputObject $doc -Depth 100
 
 # Re-read what is about to be written: it must still parse and hold the new value.
 $check = $json | ConvertFrom-Json
-if ($check.settings.voice_rules_enabled -ne $want) {
+if ($check.settings.$key -ne $want) {
     throw "Internal check failed; settings file left unchanged (backup at $backup)."
 }
 
 [System.IO.File]::WriteAllText($SettingsPath, $json, $utf8NoBom)
 if (-not $hasKey) {
-    Write-Host "Added missing key settings.voice_rules_enabled = true"
+    Write-Host "Added missing key settings.$key = true"
 }
 
 # 4. Report the value as read back from disk.
-$after = ([System.IO.File]::ReadAllText($SettingsPath, $utf8NoBom) | ConvertFrom-Json).settings.voice_rules_enabled
-Write-Host "voice_rules_enabled after:  $($after.ToString().ToLower())"
+$after = ([System.IO.File]::ReadAllText($SettingsPath, $utf8NoBom) | ConvertFrom-Json).settings.$key
+Write-Host "$key after:  $($after.ToString().ToLower())"
