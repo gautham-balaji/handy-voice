@@ -10,11 +10,17 @@
 //!
 //! A command word in the middle of normal speech ("I will send it.") is NOT a
 //! send command: the phrase must start a new sentence/clause.
+//!
+//! When no command fires, the input is returned exactly as given (whitespace
+//! included) and `Output::changed` is false.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     pub text: String,
     pub submit: bool,
+    /// True if any rule fired (new line, new paragraph, bullet point or send).
+    /// When false, `text` is the input unchanged.
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,7 +68,12 @@ pub fn process(input: &str, cfg: &Config) -> Output {
     } else {
         (input.trim().to_string(), false)
     };
-    Output { text: format_body(&body, cfg), submit }
+    let (text, formatted) = format_body(&body, cfg);
+    if !submit && !formatted {
+        // No rule fired: leave the text exactly as given, whitespace included.
+        return Output { text: input.to_string(), submit: false, changed: false };
+    }
+    Output { text, submit, changed: true }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -131,14 +142,17 @@ fn match_cmd(lower: &str, i: usize) -> Option<(usize, Cmd)> {
     None
 }
 
-fn format_body(body: &str, cfg: &Config) -> String {
+/// Applies the formatting commands; the flag says whether any command fired.
+fn format_body(body: &str, cfg: &Config) -> (String, bool) {
     let lower = body.to_ascii_lowercase();
     let mut out = String::new();
     let mut i = 0;
     let mut cap_next = false;
+    let mut fired = false;
 
     while i < body.len() {
         if let Some((len, cmd)) = match_cmd(&lower, i) {
+            fired = true;
             // drop spoken-pause spaces and a stray comma/semicolon before the command
             while out.ends_with(|c: char| c == ' ' || c == '\t' || c == ',' || c == ';') {
                 out.pop();
@@ -195,7 +209,7 @@ fn format_body(body: &str, cfg: &Config) -> String {
 
     let out = out.trim_end_matches(|c| c == ' ' || c == '\t').to_string();
     let out = if cfg.strip_bullet_period { strip_bullet_periods(&out, &cfg.bullet_marker) } else { out };
-    out.trim_start_matches(|c| c == ' ' || c == '\t').to_string()
+    (out.trim_start_matches(|c| c == ' ' || c == '\t').to_string(), fired)
 }
 
 fn strip_bullet_periods(s: &str, marker: &str) -> String {

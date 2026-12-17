@@ -9,7 +9,11 @@ fn ok(input: &str, text: &str, submit: bool) {
 }
 
 #[test] fn plain_text_untouched() { ok("Hello there, how are you?", "Hello there, how are you?", false); }
-#[test] fn empty_input() { ok("", "", false); ok("   \n", "", false); }
+#[test] fn empty_input() {
+    ok("", "", false);
+    // No rule fired, so whitespace-only input is returned unchanged (was trimmed to "").
+    ok("   \n", "   \n", false);
+}
 
 // ---- new line / paragraph
 #[test] fn new_line_basic() { ok("Hello. New line. How are you?", "Hello.\nHow are you?", false); }
@@ -55,3 +59,46 @@ fn ok(input: &str, text: &str, submit: bool) {
 }
 #[test] fn unicode_safe() { ok("Café new line ünï. Send.", "Café\nünï.", true); }
 
+
+// ---- changed flag / untouched when no rule fired
+fn changed(input: &str) -> bool { process(input, &Config::default()).changed }
+
+#[test] fn unchanged_keeps_surrounding_spaces() {
+    ok("  Hello there.  ", "  Hello there.  ", false);
+    ok("\tindented", "\tindented", false);
+    assert!(!changed("  Hello there.  "));
+}
+#[test] fn unchanged_keeps_trailing_newline() {
+    ok("Hello there.\n", "Hello there.\n", false);
+    ok("Hello there.\r\n", "Hello there.\r\n", false);
+    assert!(!changed("Hello there.\n"));
+}
+#[test] fn changed_false_when_no_rule_fired() {
+    assert!(!changed(""));
+    assert!(!changed("Hello there, how are you?"));
+    assert!(!changed("I will send it."));
+    assert!(!changed("Please resend"));
+    assert!(!changed("I will renew linearly"));
+}
+#[test] fn changed_true_when_a_rule_fired() {
+    assert!(changed("Hello. New line. How are you?"));
+    assert!(changed("First part. New paragraph. Second part."));
+    assert!(changed("Bullet point milk."));
+    assert!(changed("Sounds good. Send."));
+    assert!(changed("Hi team. New line. Meeting at five. Send."));
+}
+#[test] fn changed_text_is_still_trimmed() {
+    ok("  Hello new line world  ", "Hello\nworld", false);
+    ok("  Sounds good. Send.\n", "Sounds good.", true);
+}
+#[test] fn send_only_input() {
+    for input in ["Send.", "send", " Send it. ", "Send message\n"] {
+        let o = process(input, &Config::default());
+        assert_eq!((o.text.as_str(), o.submit, o.changed), ("", true, true), "input: {input:?}");
+    }
+}
+#[test] fn send_disabled_leaves_text_untouched() {
+    let c = Config { enable_send: false, ..Config::default() };
+    let o = process(" Sounds good. Send. ", &c);
+    assert_eq!((o.text.as_str(), o.submit, o.changed), (" Sounds good. Send. ", false, false));
+}

@@ -1,6 +1,6 @@
 //! Hook-friendly CLI: reads the transcript from stdin, writes formatted text to
 //! stdout (plus one trailing newline, which Handy's hook protocol strips).
-//!   --json       print {"text": "...", "submit": true|false}
+//!   --json       print {"text": "...", "submit": true|false, "changed": true|false}
 //!   --no-send    ignore the send command
 //! Exit code is always 0 so a bug can never block pasting.
 use std::io::{Read, Write};
@@ -35,7 +35,13 @@ fn main() {
     let stdout = std::io::stdout();
     let mut h = stdout.lock();
     if json {
-        let _ = writeln!(h, "{{\"text\":\"{}\",\"submit\":{}}}", json_escape(&out.text), out.submit);
+        let _ = writeln!(
+            h,
+            "{{\"text\":\"{}\",\"submit\":{},\"changed\":{}}}",
+            json_escape(&out.text),
+            out.submit,
+            out.changed
+        );
     } else {
         let _ = writeln!(h, "{}", out.text);
     }
