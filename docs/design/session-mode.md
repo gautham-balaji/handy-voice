@@ -1,10 +1,18 @@
 # Design: hands-free session mode
 
-Status: design spike, no code yet. Based on handy-upstream `voice-layer` (Handy v0.10.3 main).
+Status: design spike, no code yet; updated with the owner decisions of 2026-12-17. Based on handy-upstream `voice-layer` (Handy v0.10.3 main).
 Citations are `file:line` under `handy-upstream/src-tauri/src/`, plus the `handy-recorder` 0.1.2 crate (MIT) in the cargo registry.
 
 Goal: one toggle starts listening; Handy transcribes and pastes utterance after utterance (voice rules and
 "send" included) until the user ends the session. It must cost almost nothing while nobody speaks.
+
+**Owner decisions** (`docs/design/owner-decisions.md`, 2026-12-17), which are requirements:
+1. An utterance ends after **1200 ms** of silence (tunable).
+2. Saying **"stop listening"** ends the session through an internal `control` signal from the rules engine. It is never pasted and never simulates the hotkey. The hotkey still starts and stops manually.
+3. **No default idle timeout.** There is an optional long safety timeout, off by default; ask the owner before enabling any default.
+4. **Indicator:** the overlay is visible while the session is live, with a short beep on start and a different beep on end. Reuse Handy's overlay and audio-feedback code.
+5. **Wake word deferred:** not in the first build. Evaluate its cost on this laptop first; the prefix word is not chosen.
+6. **"Scratch that" later**, not in the first build.
 
 ## 1. Current behavior
 
@@ -83,9 +91,9 @@ in the gap, because the recorder discards idle chunks (`delivery.rs:29-36`). It 
 (`transcription_coordinator.rs:346-361`). Instead, one recording runs for the whole session, and the sink cuts it into segments.
 
 1. **Segmenter** (new, pure, `audio_toolkit/segmenter.rs`). It is fed `(is_speech, samples)` per VAD frame from the sink.
-   - It cuts when trailing `Noise` reaches `session_silence_ms` and the segment holds at least `session_min_speech_ms` of speech.
+   - It cuts when the segment holds at least `session_min_speech_ms` of speech and the silence since speech ended reaches `session_silence_ms` (default 1200).
+   - Silence counts from the end of speech, including the smoothing hangover. In session mode the sink uses the offline hangover (450 ms), so the segmenter waits for `session_silence_ms − 450` ms of `Noise` frames after it.
    - It hard-cuts at `session_max_utterance_s`.
-   - The effective pause is the smoothing hangover plus `session_silence_ms`. In session mode the sink uses the offline hangover (450 ms).
 2. **Segmenting `CaptureSink`** (`sink.rs:84-95`, `:172-203`).
    - Optional `segments: Option<mpsc::Sender<Segment>>`.
    - On a cut it sends `std::mem::take(&mut self.samples)` with a sequence number and keeps recording.
@@ -95,87 +103,121 @@ in the gap, because the recorder discards idle chunks (`delivery.rs:29-36`). It 
    - Calls `try_start_recording` with a segment sender and `VadPolicy::Offline`.
    - Skips `start_stream` (v1 batch-decodes each short segment).
    - Spawns one **session worker** thread that receives segments in order.
+   - Shows the overlay and plays the start beep (item 9). The hotkey stays the manual start and stop.
 4. **Shared pipeline**: extract `actions.rs:773-1091` (from "samples retrieved" to the paste result) into `deliver_capture(samples, ctx)`.
    - Both normal stop and the session worker call it.
    - Per segment it does not drop `FinishGuard` (no `notify_processing_finished`) and does not call `maybe_unload_immediately`. The model stays loaded for the session.
    - The worker is serial, so pastes never overlap or reorder. `PASTE_LOCK` serialises them anyway (`clipboard.rs:17-19`).
-5. **Session stop** (hotkey, idle timeout, or the "stop listening" voice command) reuses `Effect::Stop`.
+5. **Session stop** reuses `Effect::Stop`. Three triggers end a session: the hotkey, the "stop listening" voice command, or the optional safety timeout (off by default).
    - `stop_recording` returns the final partial segment, which is queued like the others.
    - The worker drains its queue, then drops `FinishGuard`, so the coordinator returns to `Idle`.
-   - Start/stop chimes play only at session start and end.
+   - The end beep plays as listening stops. Individual segments get no beeps.
 6. **Coordinator**: the session stays in `Stage::Recording`.
-   - Add `Command::EndSession` (from the idle timer or a voice command). It maps to `Effect::Stop` only while `Recording`.
+   - Add `Command::EndSession`, an internal signal, not a simulated key press. The session worker sends it on a `StopListening` control, and the safety timer sends it when enabled. It maps to `Effect::Stop` only while `Recording`.
    - A hotkey toggle press ends the session as it ends a recording today, so there is no new parity logic.
-7. **Voice-rules `control`** (engine, parent repo): `Output` gains `control: Option<Control>` (`StopListening`, `PauseListening`, `ScratchThat`).
-   - It is recognized only when the whole segment is the phrase. The returned text is then empty and never pasted.
-   - The engine stays Handy-independent; the CLI `--json` reports it.
-   - Handy maps `StopListening` to `EndSession` and `ScratchThat` to the undo below.
-8. **"Scratch that"**: the paste layer has no memory of past pastes today (nothing in `clipboard.rs`/`actions.rs`).
+7. **Voice-rules `control`** (engine, parent repo): `Output` gains `control: Option<Control>`. The first build has only `StopListening`; `PauseListening` and `ScratchThat` come later.
+   - "Stop listening" is recognized only in two positions, using the same boundary rules as "send":
+     - as the whole segment;
+     - as a trailing phrase after a sentence break or comma.
+   - The text before a trailing phrase is still formatted and pasted (and submitted if it ends in "send"); then the session ends.
+   - Mid-sentence use ("I will stop listening to it") is plain text.
+   - The control phrase itself is never pasted. The engine stays Handy-independent, and the CLI `--json` reports `control`.
+   - In session mode Handy checks `control` even when `voice_rules_enabled` is off. Formatting and "send" still follow that setting (a `Config` flag in the engine).
+8. **"Scratch that"** (later, owner decision 6; not in the first build): the paste layer has no memory of past pastes today (nothing in `clipboard.rs`/`actions.rs`).
    - Add `LastPaste { seq, chars, method, submitted, foreground_window, at }`, recorded after a successful paste (`clipboard.rs:917-943`).
    - Undo only when all of these hold: not `submitted` (Enter already sent, so impossible), same foreground window, and within 30 s.
    - Use Ctrl+Z for clipboard methods (one paste is one undo step in most editors; unverified per app).
    - Use Backspace × chars only for single-line text with `PasteMethod::Direct`.
    - Otherwise refuse with a notice.
+9. **Indicator** (owner decision 4), using existing code with no new frontend states or i18n strings:
+   - **Overlay**:
+     - Session start shows `show_recording_overlay` (`overlay.rs:654`).
+     - Each segment briefly shows `show_transcribing_overlay`, then goes back to recording.
+     - Session end shows transcribing while the last segment finishes, then `hide_recording_overlay` (`:781`).
+     - `show_overlay_state` skips everything when `overlay_style` is `None` (`overlay.rs:526-533`). A session needs a small backend bypass that uses the Minimal overlay for its duration.
+   - **Beeps**:
+     - Start uses `SoundType::Start` and end uses `SoundType::Stop`. Each sound theme already ships them as separate files (`audio_feedback.rs:34-41`, `settings.rs:304-311`), so the two beeps differ.
+     - `play_feedback_sound` is silent when `audio_feedback` is off (`audio_feedback.rs:49-57`). Session beeps instead play unconditionally, as `play_test_sound` does (`:69-74`), because they are the mic-live cue.
 
 ## 3. Patch plan (ordered small commits, each testable)
 
-1. `feat(rules)`: `Output.control` plus phrases, recognized only as a whole utterance. Engine unit tests in the parent repo.
-2. `feat`: pure `Segmenter` with unit tests covering silence, minimum speech, max length and noise blips.
+**First build:**
+1. `feat(rules)`: `Output.control` with `StopListening`, recognized as a whole segment or a trailing phrase. Plus a `Config` flag to check control without formatting. Engine unit tests in the parent repo.
+2. `feat`: pure `Segmenter` (1200 ms default) with unit tests covering silence, minimum speech, max length and noise blips.
 3. `feat`: `CaptureSink` segmenting mode with a segment channel. Tests in `audio_toolkit/audio/sink/tests.rs` using the existing fake-VAD harness (`sink/tests.rs:47-62`).
 4. `refactor`: extract `deliver_capture` from `TranscribeAction::stop` with no behavior change. The full `cargo test` must stay green.
 5. `feat`: backend-only `session_*` settings with serde defaults, plus a settings test like `voice_rules_are_off_by_default`.
-6. `feat`: session worker plus the start/stop session path behind `session_mode_enabled` (off by default). Manual test.
-7. `feat`: `Command::EndSession` plus the idle timeout. Coordinator unit tests next to `toggle_mode_*`.
-8. `feat`: map `control` (`StopListening`, `PauseListening`) in Handy.
-9. `feat`: `LastPaste` plus "scratch that", with a pure decision function `undo_plan(last, now, window) -> Undo` and unit tests.
-10. `feat`: session indicator (tray tooltip "Listening (session)", overlay label), end-of-session chime, and refusal to start a session with no visible indicator.
+6. `feat`: session indicator helpers: a session overlay that ignores `overlay_style` `None`, and beeps that ignore `audio_feedback`. Unit-test the pure decision functions.
+7. `feat`: session worker plus the hotkey start/stop session path behind `session_mode_enabled` (off by default), with overlay and beeps. Manual test.
+8. `feat`: `Command::EndSession`, mapping `StopListening` to it. Coordinator unit tests next to `toggle_mode_*`. Manual test of "stop listening".
+9. `feat`: optional safety timeout via `EndSession`, default off. Unit-test the timer decision.
+
+**Later (not in the first build):** "scratch that" (`LastPaste` plus a pure `undo_plan(last, now, window) -> Undo` with unit tests), "pause listening", and the wake word (§7).
 
 ## 4. New settings (backend-only, in `settings.rs` like `voice_rules_enabled` at `:578`)
 
 | key | default | meaning |
 |---|---|---|
 | `session_mode_enabled` | `false` | a toggle press starts a session instead of a single recording |
-| `session_silence_ms` | `700` | silence after the VAD hangover that ends an utterance (about 1.15 s pause in total) |
+| `session_silence_ms` | `1200` | silence after speech (hangover included) that ends an utterance; owner decision 1 |
 | `session_min_speech_ms` | `300` | shorter speech bursts are dropped (keyboard clicks, coughs) |
 | `session_max_utterance_s` | `45` | hard cut, so a monologue still pastes in pieces |
-| `session_idle_timeout_s` | `120` | end the session after this long with no speech; `0` = never |
+| `session_safety_timeout_s` | `0` (off) | optional: end the session after this long with no speech. Off by default (owner decision 3); ask the owner before giving it any default |
 
-The defaults are starting points to tune in manual tests; they are not measured.
+`session_silence_ms` is the owner's value. The other defaults are starting points to tune in manual tests; they are not measured.
 
 ## 5. Risks and failure modes
 - **Audio lost between segments**: avoided by never stopping the recorder. Remaining risk is a cut inside a word at the max-length hard cut. Mitigation: cut only on a `Noise` frame after max, and hard-cut at max + 5 s.
 - **Double paste**: each segment is moved out of the buffer once (`mem::take`) with a sequence number, and the final flush at stop takes only what remains. The worker pastes in sequence order.
-- **Hotkey during processing**: ends listening at once (mic off, stop chime). Queued segments still paste unless cancelled (owner question 3). The coordinator stays `Processing` until the worker drains, so a new session cannot start on top.
+- **Hotkey during processing**: ends listening at once (mic off, end beep). Queued segments still paste unless cancelled (open question 2). The coordinator stays `Processing` until the worker drains, so a new session cannot start on top.
 - **Cancel** (`utils.rs:221-246`): it must also clear the worker queue and bump the cancel generation. `deliver_capture` already checks `was_cancelled_since` at each step.
-- **Pasting into the wrong window**: speech goes wherever focus is when the segment finishes. This is the main hands-free risk, especially with "send". Option: record the foreground window at speech onset and skip the paste if it changed (owner question 6).
+- **Pasting into the wrong window**: speech goes wherever focus is when the segment finishes. This is the main hands-free risk, especially with "send". Option: record the foreground window at speech onset and skip the paste if it changed (open question 4).
 - **Model unload "Immediately"**: would reload the model per segment, so the session must suppress `maybe_unload_immediately` (`managers/transcription.rs:504-517`) until it ends.
 - **`mute_while_recording`**: would mute system audio for the whole session (`managers/audio.rs:865`).
 - **Media playback**: speakers playing speech near the mic get transcribed. The safe default is to note it. A guard could skip segments while media plays (unverified how to detect).
 - **Idle cost**: mic stream open, plus Silero on 1 thread per 32 ms frame (or Earshot), plus segments decoded only after speech. Idle CPU and RAM are not measured yet and are part of the test plan.
 - **History growth**: one WAV and one entry per segment (existing retention settings apply, `settings.rs:475-477`).
 - **"Send" as its own segment**: a lone "send" already presses the submit key without pasting (task 01). That is correct, but it is now one pause away from the text it submits.
+- **Forgotten live mic**: with no default timeout, a session runs until it is stopped. Mitigations:
+  - The overlay is visible for the whole session, and there are start and end beeps.
+  - Windows' own mic-in-use icon shows.
+  - The optional safety timeout exists but is off by default.
+- **"Stop listening" missed or false**:
+  - If missed (misheard as "stop listing"), the session keeps running and the hotkey still stops it.
+  - A false stop needs the phrase at the end of a sentence; mid-sentence use is ignored.
+  - Near-miss phrases are covered by unit tests.
+- **Pause too short or long**: at 1200 ms, a long think inside a sentence splits it into two pastes. Mitigation: `session_silence_ms` is a setting.
 
 ## 6. Test plan
 **Unit** (`cargo test`):
-- Segmenter state machine.
+- Segmenter state machine: cuts at 1200 ms, not at 1100 ms.
 - Sink segmenting with the fake VAD: no samples lost across cuts, sum of segment lengths equals the emitted samples.
-- Rules `control` phrases and the near-miss phrases that must not trigger.
+- Rules `control` cases:
+  - "Stop listening." alone → control, empty text.
+  - "Thanks. Stop listening." → text "Thanks.", control.
+  - "Sounds good, send. Stop listening." → submit plus control.
+  - "I will stop listening to it." → plain text, no control.
 - Coordinator `EndSession` in each stage.
-- `undo_plan` decisions.
+- Safety-timer decision: never fires when set to 0.
 - Settings defaults.
 
 **Manual** (dev build, then `docs/TEST-PLAN.md` apps):
-1. Three sentences with 2 s pauses produce three pastes, in order, with none missing.
-2. A short pause under 1 s inside a sentence produces one paste.
-3. "Sounds good. [pause] send." pastes, then presses Enter.
-4. Toggle mid-sentence: the partial sentence pastes and the mic goes off.
-5. Cancel mid-segment: nothing more pastes.
-6. Idle timeout ends the session with a chime.
-7. Keyboard typing near the mic produces no pastes.
-8. Task Manager shows Handy CPU and RAM idle in a session against an idle normal Handy.
-9. "Scratch that" in Notepad, VS Code and the WhatsApp Web box; it refuses after a send.
+1. Hotkey starts a session: the overlay appears and the start beep plays, even with `audio_feedback` off and `overlay_style` None.
+2. Three sentences with 2 s pauses produce three pastes, in order, with none missing.
+3. A pause under 1 s inside a sentence produces one paste.
+4. "Sounds good. [pause] send." pastes, then presses Enter.
+5. "Stop listening." ends the session: the end beep plays (different from start), the overlay hides, nothing is pasted, and the mic is released.
+6. "Thanks. Stop listening." pastes "Thanks." and then ends the session.
+7. "I will stop listening to music" is pasted, and the session continues.
+8. Hotkey mid-sentence: the partial sentence pastes and the session ends with the end beep.
+9. Cancel mid-segment: nothing more pastes.
+10. Leave a session idle for 5 minutes: it stays open (no default timeout), and the overlay is still visible.
+11. Keyboard typing near the mic produces no pastes.
+12. Task Manager shows Handy CPU and RAM idle in a session against an idle normal Handy.
 
-## 7. Wake word (later phase; nothing below is benchmarked)
+## 7. Wake word (deferred; owner decision 5)
+Not in the first build. Before committing to one, measure idle CPU and RAM on this laptop (16 GB, i7-1355U, no GPU) with a session left idle.
+Start with option 1, which needs no new dependency. The prefix word is not chosen yet. Nothing below is benchmarked.
 1. **VAD-gated ASR keyword**: run the already-loaded ASR only on VAD speech and match a phrase ("hey handy") in the text.
    - No new dependency.
    - Alternatively, a small second model: `moonshine-streaming-tiny`, MIT, 44M params, Q8_0 50 MB per the catalog.
@@ -193,20 +235,21 @@ Related: `smart-turn-v3.2` (BSD-2-Clause, Q8_0 10.7 MB) could replace the fixed 
   - Overlay `show_recording_overlay` / `show_streaming_overlay` / `show_transcribing_overlay` / `hide_recording_overlay` (`overlay.rs:654-669`, `:781`) and `emit_recording_ready` (`:639`).
   - Chimes `SoundType::{Start, Stop}` (`audio_feedback.rs:13-16`).
   - The cancel shortcut, registered only while recording (`shortcut/mod.rs:73-83`).
-- **Needed**:
-  - The overlay stays visible for the whole session, and a session is refused if `overlay_style` is `None`.
-  - A "listening" state distinct from "transcribing segment n".
-  - A chime on every session end, whether hotkey, voice, idle timeout or error.
-  - Tray tooltip "Listening (session)".
+- **Needed** (owner decision 4; details in §2 item 9):
+  - The overlay is visible for the whole session, even with `overlay_style` `None`.
+  - A start beep, and a different end beep on every session end (hotkey, "stop listening", safety timeout, cancel or error), even with `audio_feedback` off.
+  - No beeps per segment.
+  - Later, optional: a tray tooltip "Listening (session)" and a distinct "listening" overlay label. Both need frontend or i18n work, so they are not in the first build.
   - Windows' own mic-in-use icon appears while the stream is open (OS behaviour; not verified on this machine).
 
 ## 9. Open questions for the owner
-1. Pause length: is about 1.2 s of silence right for ending an utterance, or do you prefer longer?
-2. Hotkey: should session mode apply only with Toggle activation, or with HoldOrToggle (tap = session, hold = one utterance)?
-3. When you end a session while segments are still transcribing: paste them, or drop them?
-4. "Pause listening": should it turn the mic off (same as stop), or keep transcribing to catch "resume listening" (mic stays live)?
-5. Spacing: insert a space between consecutive segments (`append_trailing_space`), or rely on the rules engine?
-6. Focus guard: skip a paste if the foreground window changed since you started speaking?
-7. Command wording: "stop listening", "pause listening", "scratch that", or other phrases?
-8. Idle timeout: is 120 s right, and should it end silently or with a chime?
-9. Do you want live text in the overlay per segment in v1, or is batch per segment enough?
+Answered in `owner-decisions.md`: pause length (1200 ms), ending by voice ("stop listening"), idle timeout (none by default), indicator (overlay plus two beeps), wake word (deferred), "scratch that" (later).
+
+Still open:
+1. Hotkey: should session mode apply only with Toggle activation, or with HoldOrToggle (tap = session, hold = one utterance)?
+2. When you end a session while segments are still transcribing: paste them, or drop them? (Assumed: paste them.)
+3. Spacing: insert a space between consecutive segments (`append_trailing_space`), or rely on the rules engine?
+4. Focus guard: skip a paste if the foreground window changed since you started speaking?
+5. Do you want live text in the overlay per segment in v1, or is batch per segment enough? (Assumed: batch.)
+6. Indicator overrides: is it OK that session beeps play with `audio_feedback` off and the overlay shows with `overlay_style` None? (Assumed: yes, as the mic-live cue.)
+7. For later: should "pause listening" turn the mic off, or keep transcribing to catch "resume listening"? What wording for "scratch that"?
