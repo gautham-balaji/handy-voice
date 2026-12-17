@@ -1,10 +1,13 @@
 //! Hook-friendly CLI: reads the transcript from stdin, writes formatted text to
 //! stdout (plus one trailing newline, which Handy's hook protocol strips).
-//!   --json       print {"text": "...", "submit": true|false, "changed": true|false}
+//!   --json       print {"text": "...", "submit": true|false, "changed": true|false,
+//!                "control": null|"stop_listening"}
 //!   --no-send    ignore the send command
+//!   --no-format  ignore formatting commands and send (control phrases only)
+//!   --control    recognize session control phrases ("stop listening")
 //! Exit code is always 0 so a bug can never block pasting.
 use std::io::{Read, Write};
-use voice_rules::{process, Config};
+use voice_rules::{process, Config, Control};
 
 fn json_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
@@ -29,6 +32,12 @@ fn main() {
     if args.iter().any(|a| a == "--no-send") {
         cfg.enable_send = false;
     }
+    if args.iter().any(|a| a == "--no-format") {
+        cfg.enable_formatting = false;
+    }
+    if args.iter().any(|a| a == "--control") {
+        cfg.enable_control = true;
+    }
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let out = process(&input, &cfg);
@@ -37,10 +46,14 @@ fn main() {
     if json {
         let _ = writeln!(
             h,
-            "{{\"text\":\"{}\",\"submit\":{},\"changed\":{}}}",
+            "{{\"text\":\"{}\",\"submit\":{},\"changed\":{},\"control\":{}}}",
             json_escape(&out.text),
             out.submit,
-            out.changed
+            out.changed,
+            match out.control {
+                None => "null",
+                Some(Control::StopListening) => "\"stop_listening\"",
+            }
         );
     } else {
         let _ = writeln!(h, "{}", out.text);

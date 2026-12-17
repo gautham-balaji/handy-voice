@@ -102,3 +102,70 @@ fn changed(input: &str) -> bool { process(input, &Config::default()).changed }
     let o = process(" Sounds good. Send. ", &c);
     assert_eq!((o.text.as_str(), o.submit, o.changed), (" Sounds good. Send. ", false, false));
 }
+
+// ---- session control ("stop listening"), only with enable_control
+use voice_rules::Control;
+
+fn session_cfg() -> Config { Config { enable_control: true, ..Config::default() } }
+fn ctl(input: &str) -> (String, bool, bool, Option<Control>) {
+    let o = process(input, &session_cfg());
+    (o.text, o.submit, o.changed, o.control)
+}
+const STOP: Option<Control> = Some(Control::StopListening);
+
+#[test] fn stop_listening_alone() {
+    for input in ["Stop listening.", "stop listening", "  Stop listening!  ", "Stop listening\n"] {
+        assert_eq!(ctl(input), (String::new(), false, true, STOP), "input: {input:?}");
+    }
+}
+#[test] fn stop_listening_trailing_after_sentence() {
+    assert_eq!(ctl("Thanks. Stop listening."), ("Thanks.".into(), false, true, STOP));
+    assert_eq!(ctl("Thanks, stop listening."), ("Thanks".into(), false, true, STOP));
+    assert_eq!(ctl("All done!\nStop listening"), ("All done!".into(), false, true, STOP));
+}
+#[test] fn stop_listening_mid_sentence_is_text() {
+    for input in ["I will stop listening to it.", "I will stop listening.", "Please don't stop listening now"] {
+        assert_eq!(ctl(input), (input.to_string(), false, false, None), "input: {input:?}");
+    }
+}
+#[test] fn stop_listening_case_insensitive() {
+    assert_eq!(ctl("STOP LISTENING"), (String::new(), false, true, STOP));
+    assert_eq!(ctl("Thanks. sToP LiStEnInG."), ("Thanks.".into(), false, true, STOP));
+}
+#[test] fn stop_listening_with_send() {
+    assert_eq!(ctl("Okay. Send. Stop listening."), ("Okay.".into(), true, true, STOP));
+    assert_eq!(ctl("Sounds good, send it. Stop listening."), ("Sounds good".into(), true, true, STOP));
+}
+#[test] fn stop_listening_with_formatting() {
+    assert_eq!(ctl("Hi. New line. Bye. Stop listening."), ("Hi.\nBye.".into(), false, true, STOP));
+}
+#[test] fn control_off_by_default_keeps_phrase_as_text() {
+    let o = process("Thanks. Stop listening.", &Config::default());
+    assert_eq!((o.text.as_str(), o.submit, o.changed, o.control), ("Thanks. Stop listening.", false, false, None));
+    let o = process("Stop listening.", &Config::default());
+    assert_eq!((o.text.as_str(), o.changed, o.control), ("Stop listening.", false, None));
+}
+#[test] fn control_only_when_formatting_off() {
+    let c = Config { enable_formatting: false, ..session_cfg() };
+    // Control still fires; formatting and send do not.
+    let o = process("Hi new line there. Send. Stop listening.", &c);
+    assert_eq!((o.text.as_str(), o.submit, o.changed, o.control), ("Hi new line there. Send.", false, true, STOP));
+    // Nothing fired: the input comes back untouched, whitespace included.
+    let o = process("  Hi new line there. Send.  ", &c);
+    assert_eq!((o.text.as_str(), o.submit, o.changed, o.control), ("  Hi new line there. Send.  ", false, false, None));
+}
+#[test] fn control_enabled_keeps_unchanged_invariant() {
+    for input in ["  Hello there.  ", "Hello there.\n", "I will send it.", ""] {
+        assert_eq!(ctl(input), (input.to_string(), false, false, None), "input: {input:?}");
+    }
+    // Rules that fire without control still report changed and no control.
+    assert_eq!(ctl("Sounds good. Send."), ("Sounds good.".into(), true, true, None));
+    assert_eq!(ctl("a newline b"), ("a\nb".into(), false, true, None));
+}
+#[test] fn custom_stop_phrase() {
+    let c = Config { stop_listening: vec!["end session".into()], ..session_cfg() };
+    let o = process("Thanks. End session.", &c);
+    assert_eq!((o.text.as_str(), o.control), ("Thanks.", STOP));
+    let o = process("Thanks. Stop listening.", &c);
+    assert_eq!((o.text.as_str(), o.control), ("Thanks. Stop listening.", None));
+}

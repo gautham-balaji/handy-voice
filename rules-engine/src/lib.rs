@@ -11,6 +11,11 @@
 //! A command word in the middle of normal speech ("I will send it.") is NOT a
 //! send command: the phrase must start a new sentence/clause.
 //!
+//! Session control (only when `Config::enable_control` is set):
+//!   "stop listening" as the whole utterance, or trailing after a sentence
+//!   break or comma  -> control = Some(StopListening), phrase removed.
+//!   Mid-sentence ("I will stop listening to it") is plain text.
+//!
 //! When no command fires, the input is returned exactly as given (whitespace
 //! included) and `Output::changed` is false.
 
@@ -18,9 +23,20 @@
 pub struct Output {
     pub text: String,
     pub submit: bool,
-    /// True if any rule fired (new line, new paragraph, bullet point or send).
-    /// When false, `text` is the input unchanged.
+    /// True if any rule fired (new line, new paragraph, bullet point, send or
+    /// a control phrase). When false, `text` is the input unchanged.
     pub changed: bool,
+    /// A session command recognized in the utterance. Its phrase is removed
+    /// from `text` and must never be pasted. Always `None` unless
+    /// `Config::enable_control` is set.
+    pub control: Option<Control>,
+}
+
+/// Session commands: they steer the dictation session, never pasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// End the hands-free session ("stop listening").
+    StopListening,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +50,14 @@ pub struct Config {
     pub bullet_marker: String,
     /// Master switch for the send command.
     pub enable_send: bool,
+    /// Master switch for formatting commands AND send. Off: only control
+    /// phrases are checked (session mode with voice formatting turned off).
+    pub enable_formatting: bool,
+    /// Check for session control phrases. Off by default, so plain dictation
+    /// keeps "stop listening" as text.
+    pub enable_control: bool,
+    /// Phrases that end a session (same boundary rule as "send it").
+    pub stop_listening: Vec<String>,
 }
 
 impl Default for Config {
@@ -44,6 +68,9 @@ impl Default for Config {
             strip_bullet_period: true,
             bullet_marker: "- ".into(),
             enable_send: true,
+            enable_formatting: true,
+            enable_control: false,
+            stop_listening: vec!["stop listening".into()],
         }
     }
 }
@@ -63,17 +90,36 @@ const COMMANDS: &[(&str, Cmd)] = &[
 ];
 
 pub fn process(input: &str, cfg: &Config) -> Output {
-    let (body, submit) = if cfg.enable_send {
-        split_send(input.trim(), cfg)
+    let (rest, control) = if cfg.enable_control {
+        split_control(input.trim(), cfg)
     } else {
-        (input.trim().to_string(), false)
+        (input.trim().to_string(), None)
     };
-    let (text, formatted) = format_body(&body, cfg);
-    if !submit && !formatted {
+    let (body, submit) = if cfg.enable_formatting && cfg.enable_send {
+        split_send(&rest, cfg)
+    } else {
+        (rest, false)
+    };
+    let (text, formatted) = if cfg.enable_formatting {
+        format_body(&body, cfg)
+    } else {
+        (body, false)
+    };
+    if !submit && !formatted && control.is_none() {
         // No rule fired: leave the text exactly as given, whitespace included.
-        return Output { text: input.to_string(), submit: false, changed: false };
+        return Output {
+            text: input.to_string(),
+            submit: false,
+            changed: false,
+            control: None,
+        };
     }
-    Output { text, submit, changed: true }
+    Output {
+        text,
+        submit,
+        changed: true,
+        control,
+    }
 }
 
 fn is_word_char(c: char) -> bool {
@@ -100,26 +146,53 @@ fn split_send(s: &str, cfg: &Config) -> (String, bool) {
         }
         let start = lower.len() - p_lower.len();
         let before = &trimmed[..start];
-        let boundary_ok = if before.trim().is_empty() || before.ends_with('\n') {
-            true
-        } else if !before.ends_with(char::is_whitespace) {
-            false // glued to the previous word, e.g. "resend"
-        } else {
-            match before.trim_end().chars().last() {
-                Some('.') | Some('!') | Some('?') => true,
-                Some(',') | Some(';') => comma_ok,
-                _ => false,
-            }
-        };
-        if boundary_ok {
-            let body = before
-                .trim_end()
-                .trim_end_matches(|c| c == ',' || c == ';')
-                .to_string();
-            return (body, true);
+        if phrase_boundary_ok(before, comma_ok) {
+            return (body_before(before), true);
         }
     }
     (s.to_string(), false)
+}
+
+/// Whether a command phrase that follows `before` starts its own sentence
+/// (or clause, when `comma_ok`), rather than ending normal speech.
+fn phrase_boundary_ok(before: &str, comma_ok: bool) -> bool {
+    if before.trim().is_empty() || before.ends_with('\n') {
+        true
+    } else if !before.ends_with(char::is_whitespace) {
+        false // glued to the previous word, e.g. "resend"
+    } else {
+        match before.trim_end().chars().last() {
+            Some('.') | Some('!') | Some('?') => true,
+            Some(',') | Some(';') => comma_ok,
+            _ => false,
+        }
+    }
+}
+
+/// The text before a removed trailing command, without the clause separator.
+fn body_before(before: &str) -> String {
+    before
+        .trim_end()
+        .trim_end_matches(|c| c == ',' || c == ';')
+        .to_string()
+}
+
+/// A trailing session-control phrase: the whole utterance, or after a
+/// sentence break or comma. Returns the text before it and the control.
+fn split_control(s: &str, cfg: &Config) -> (String, Option<Control>) {
+    let trimmed = s.trim_end_matches(|c: char| c.is_whitespace() || ".!?,;:".contains(c));
+    let lower = trimmed.to_ascii_lowercase();
+    for p in &cfg.stop_listening {
+        let p_lower = p.to_ascii_lowercase();
+        if p_lower.is_empty() || !lower.ends_with(&p_lower) {
+            continue;
+        }
+        let before = &trimmed[..lower.len() - p_lower.len()];
+        if phrase_boundary_ok(before, true) {
+            return (body_before(before), Some(Control::StopListening));
+        }
+    }
+    (s.to_string(), None)
 }
 
 fn match_cmd(lower: &str, i: usize) -> Option<(usize, Cmd)> {
