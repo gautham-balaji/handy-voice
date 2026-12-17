@@ -13,3 +13,18 @@ Recorded 2026-12-17. These answer the open questions in task 04; treat them as r
 5. Voice-started sessions (wake word): wanted eventually, NOT in the first build. Evaluate cost on this
    laptop (16 GB RAM, i7-1355U, no GPU) before committing; the prefix word is not chosen yet.
 6. "Scratch that" (undo last paste) wanted as a later command.
+
+## Answers to the open questions in session-mode.md section 9 (recorded 2026-12-18; owner may veto)
+7. Hotkey: session mode with Toggle activation only in the first build. Hold-to-talk keeps its current
+   single-utterance behavior and must be unchanged.
+8. Ending a session while utterances are still transcribing: paste them (never lose finished speech), in order,
+   then end.
+9. Spacing: the session worker puts one space between consecutive utterances, unless the previous text ended with
+   a newline or the next starts with a newline or bullet marker. Make it a pure function with unit tests.
+10. Focus guard: ON by default (setting `session_focus_guard`, default true). If the foreground window changed
+    since that utterance started, do NOT paste and do NOT press Enter; raise a notice and keep the text in
+    history. Never press Enter in a different window than the one the speech started in.
+11. Live overlay text: not in v1; transcribe each utterance when it ends.
+12. Session beeps play even if audio feedback is off, and the session overlay shows even when overlay style is
+    None (they are the mic-is-live cue). Yes.
+13. "Pause listening" and "scratch that": later, not in the first build. Keep the phrase "stop listening".
