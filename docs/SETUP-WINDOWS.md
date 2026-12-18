@@ -14,8 +14,10 @@ Verify (new terminal):
 
 Then:
 
-    git clone https://github.com/cjpais/Handy.git handy-upstream   # or your fork
+    powershell -ExecutionPolicy Bypass -File scripts\apply-patches.ps1   # recreates the patched Handy in handy-upstream
     cd handy-upstream; bun install; bun tauri dev
+
+Full steps: docs/BUILDING.md.
 
 Tips for this 16 GB laptop: close Chrome/VS Code heavy tabs before the first build; set CARGO_BUILD_JOBS=4 to cap peak RAM.
 Upstream reference: BUILD.md in the Handy repo.

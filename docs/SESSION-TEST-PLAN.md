@@ -12,8 +12,8 @@ pastes what you said; the next press (or saying "stop listening") ends it.
 
 ## Enable
 1. Quit Handy: tray icon, right-click, Quit. (The scripts refuse while handy.exe runs.)
-2. `powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -On`
-3. `powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -Session -On`
+2. In `handy-upstream`: `powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On`
+3. `powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On`
    If it warns that activation is not Toggle, do step 5b.
 4. Make sure Handy is still quit (no handy.exe in Task Manager).
 5. In `handy-upstream`: `bun tauri dev`.
@@ -22,7 +22,7 @@ pastes what you said; the next press (or saying "stop listening") ends it.
 6. Toggle hotkey: Left Ctrl + Left Shift. Keep the `bun tauri dev` console visible. Session lines start
    with "Session".
 
-To turn it off again: quit the dev build, then `scripts\voice-rules.ps1 -Session -Off`.
+To turn it off again: quit the dev build, then `voice\scripts\voice-rules.ps1 -Session -Off`.
 
 ## Cases
 Use a new, empty VS Code editor tab (File > New Text File) unless a case names another app.
@@ -63,7 +63,7 @@ Use a new, empty VS Code editor tab (File > New Text File) unless a case names a
 | # | Do | Expected |
 |---|----|----------|
 | 16 | Set Activation to **Push-to-talk**: hold the hotkey, speak, release. Then **Hold-or-toggle**: hold, speak, release. | Exactly as before: one recording, one paste; no session, no session beeps. Set Activation back to Toggle after. |
-| 17 | Quit the dev build, run `scripts\voice-rules.ps1 -Session -Off`, start `bun tauri dev`, then toggle-dictate a sentence. | Exactly as before session mode: one recording per press, pasted at the second press. Turn it back on with `-Session -On` (dev build quit first). |
+| 17 | Quit the dev build, run `voice\scripts\voice-rules.ps1 -Session -Off`, start `bun tauri dev`, then toggle-dictate a sentence. | Exactly as before session mode: one recording per press, pasted at the second press. Turn it back on with `-Session -On` (dev build quit first). |
 | 18 | Set Model unload to **Immediately**. Start a session and say three sentences with pauses. | Utterances 2 and 3 paste as quickly as the first (no model reload between them). The console shows no "Immediately unloading model" between utterances, and one after the session ends. |
 
 ### F. "Send" (voice rules on): ONLY WhatsApp Web message-yourself chat, a NEW Claude desktop chat, or the VS Code editor
@@ -79,7 +79,7 @@ Use a new, empty VS Code editor tab (File > New Text File) unless a case names a
 | 22 | "Stop listening." | End beep; nothing pasted; overlay hides; Windows' microphone-in-use icon goes away. |
 | 23 | "Thanks. Stop listening." | `Thanks.` pasted, then the session ends (end beep). |
 | 24 | "I will stop listening to music." pause | Pasted as text; the session keeps listening. |
-| 25 | Quit the dev build, run `scripts\voice-rules.ps1 -Off`, start `bun tauri dev`. In a session say "Hello new line world. Stop listening." | `Hello new line world.` pasted literally (no formatting with rules off), then the session ends. Turn rules back on with `-On` afterwards. |
+| 25 | Quit the dev build, run `voice\scripts\voice-rules.ps1 -Off`, start `bun tauri dev`. In a session say "Hello new line world. Stop listening." | `Hello new line world.` pasted literally (no formatting with rules off), then the session ends. Turn rules back on with `-On` afterwards. |
 | 26 | "Stop listening." and keep talking right after it, before the end beep. | Nothing after "stop listening" is pasted. |
 
 ### H. Idle cost

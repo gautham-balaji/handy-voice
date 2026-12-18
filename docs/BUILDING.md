@@ -1,9 +1,11 @@
 # Building handy-voice
 
-handy-voice is Handy (https://github.com/cjpais/Handy) with a set of patches, plus the rules engine in
-`rules-engine/`. This repository holds everything needed to rebuild it: the patches in `patches/`, one per
-commit on top of upstream commit `da0efb5e`, and the scripts in `scripts/`. The patched Handy clone itself,
-`handy-upstream/`, is not committed (it is in `.gitignore`); `scripts/apply-patches.ps1` recreates it.
+handy-voice is Handy (https://github.com/cjpais/Handy) with a set of patches. The patches carry the whole
+voice layer: Handy's changes and a top-level `voice\` folder with the rules engine (`voice\rules-engine`), its
+scripts (`voice\scripts`) and the rules-file doc (`voice\docs\RULES-FILE.md`). This repository holds the
+patches in `patches/`, one per commit on top of upstream commit `da0efb5e`, and the scripts in `scripts/` that
+apply and refresh them. The patched Handy clone itself, `handy-upstream/`, is not committed (it is in
+`.gitignore`); `scripts/apply-patches.ps1` recreates it.
 
 These steps are for Windows 11 x64 in PowerShell.
 
@@ -36,9 +38,8 @@ This clones https://github.com/cjpais/Handy.git into `handy-upstream\`, checks o
 author. The script refuses to run if `handy-upstream\` already exists and is not empty, and it never builds.
 If a patch fails, it stops and tells you how many patches went in and how to abort.
 
-Another folder works too (`-Target D:\somewhere\handy-upstream`), but the Handy fork uses the rules engine as
-a path dependency, `../../rules-engine` relative to `handy-upstream\src-tauri`. So `handy-upstream\` and
-`rules-engine\` must be siblings, as they are with the default target.
+Another folder works too (`-Target D:\somewhere\handy-upstream`). The rules engine is inside the clone, in
+`voice\rules-engine`, so the clone builds on its own.
 
 ## 3. Build and run
 
@@ -63,10 +64,11 @@ data folder and the same hotkey.
 ## 4. Turn on voice rules and session mode
 
 Both are off by default, so the patched build behaves like stock Handy until you turn them on. Quit Handy
-first (the script refuses while it runs, because Handy rewrites its settings file), then:
+first (the script refuses while it runs, because Handy rewrites its settings file), then, from
+`handy-upstream\`:
 
-    powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -On            # formatting + spoken "send"
-    powershell -ExecutionPolicy Bypass -File scripts\voice-rules.ps1 -Session -On   # hands-free session mode
+    powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On            # formatting + spoken "send"
+    powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On   # hands-free session mode
 
 `-Off` turns either off again. The script edits `%APPDATA%\com.pais.handy\settings_store.json`, after making a
 timestamped backup next to it. Session mode only starts with the shortcut's Activation set to Toggle; the script
@@ -80,7 +82,9 @@ Optional. Without it the built-in defaults apply. It lives in Handy's app data f
 - Normal install and dev build: `%APPDATA%\com.pais.handy\voice-rules.json`
 - Portable install: the portable `Data` folder.
 
-Edits apply to the next utterance, with no restart. Format, defaults and tuning: `docs/RULES-FILE.md`.
+Edits apply to the next utterance, with no restart. Format, defaults and tuning:
+`handy-upstream\voice\docs\RULES-FILE.md`. For tuning, `python voice\scripts\history_peek.py --last 300` (from
+`handy-upstream\`) lists recent dictation worth checking; it reads only a temporary copy of Handy's history.
 
 ## How to refresh patches
 

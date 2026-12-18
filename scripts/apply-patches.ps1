@@ -11,9 +11,8 @@
   4. Prints how to build. It never runs a build.
   On any failure it stops and says what state the target folder is in.
 
-  The fork's src-tauri\Cargo.toml uses the rules engine as a path dependency
-  (../../rules-engine), so the target must sit next to rules-engine\, which is
-  what the default target does.
+  The rules engine comes with the patches (voice\rules-engine in the clone), so
+  the clone builds on its own, in any folder.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\apply-patches.ps1
@@ -115,7 +114,6 @@ if ($count -ne $patches.Count) {
 
 # --- Next steps (this script never builds) --------------------------------
 
-$rulesEngine = Join-Path (Split-Path -Parent $Target) 'rules-engine'
 Write-Host ''
 Write-Host "Done: $count patches applied on branch $Branch in $Target"
 Write-Host ''
@@ -124,8 +122,4 @@ Write-Host "  cd `"$Target`""
 Write-Host '  bun install'
 Write-Host '  bun tauri dev'
 Write-Host ''
-Write-Host 'The rules engine must sit at ../../rules-engine relative to handy-upstream\src-tauri,'
-Write-Host "that is at $rulesEngine"
-if (-not (Test-Path -LiteralPath (Join-Path $rulesEngine 'Cargo.toml'))) {
-    Write-Host "WARNING: $rulesEngine\Cargo.toml not found; the build will fail until rules-engine\ is there." -ForegroundColor Yellow
-}
+Write-Host 'The voice layer (rules engine, scripts, rules-file doc) is in voice\; start with voice\README.md.'

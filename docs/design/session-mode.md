@@ -115,7 +115,7 @@ in the gap, because the recorder discards idle chunks (`delivery.rs:29-36`). It 
 6. **Coordinator**: the session stays in `Stage::Recording`.
    - Add `Command::EndSession`, an internal signal, not a simulated key press. The session worker sends it on a `StopListening` control, and the safety timer sends it when enabled. It maps to `Effect::Stop` only while `Recording`.
    - A hotkey toggle press ends the session as it ends a recording today, so there is no new parity logic.
-7. **Voice-rules `control`** (engine, parent repo): `Output` gains `control: Option<Control>`. The first build has only `StopListening`; `PauseListening` and `ScratchThat` come later.
+7. **Voice-rules `control`** (engine, now in the fork's `voice/rules-engine`): `Output` gains `control: Option<Control>`. The first build has only `StopListening`; `PauseListening` and `ScratchThat` come later.
    - "Stop listening" is recognized only in two positions, using the same boundary rules as "send":
      - as the whole segment;
      - as a trailing phrase after a sentence break or comma.

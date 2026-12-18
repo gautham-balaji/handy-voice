@@ -30,5 +30,6 @@ The files in patches/ are changes to Handy's source and contain parts of
 it; they are covered by the notice above. The patched Handy clone they
 recreate (handy-upstream/, not committed here) keeps Handy's own LICENSE
 and copyright notices unchanged.
-The rules engine in rules-engine/ is original code and does not include
-Handy source.
+The voice layer in the fork's voice/ folder (the rules engine, its
+scripts and docs, added by the patches) is original code and does not
+include Handy source.

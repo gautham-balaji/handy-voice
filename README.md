@@ -11,11 +11,13 @@ so this project will get its own name and branding before it is published.
 
 ## What is here
 
-- `rules-engine/`: the rules engine (Rust crate `voice-rules`). It is independent of Handy and has its own tests.
-- `patches/`: the changes to Handy, one patch per commit on top of upstream commit `da0efb5e`.
-- `scripts/`: `apply-patches.ps1` recreates the patched Handy; `export-patches.ps1` refreshes `patches/`;
-  `voice-rules.ps1` turns voice rules and session mode on or off; `history_peek.py` reviews recent dictation.
-- `docs/`: `BUILDING.md` (start here), `RULES-FILE.md`, test plans and design notes.
+- `patches/`: the changes to Handy, one patch per commit on top of upstream commit `da0efb5e`. They include
+  the voice layer itself, a `voice/` folder in the patched Handy: the rules engine (Rust crate `voice-rules`,
+  independent of Handy, with its own tests), `voice-rules.ps1` to turn voice rules and session mode on or off,
+  `history_peek.py` to review recent dictation, and `RULES-FILE.md`, the voice-rules file reference.
+- `scripts/`: `apply-patches.ps1` recreates the patched Handy in `handy-upstream/`; `export-patches.ps1`
+  refreshes `patches/`.
+- `docs/`: `BUILDING.md` (start here), test plans and design notes.
 
 ## Status
 
