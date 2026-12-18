@@ -5,11 +5,20 @@
 //!   "new line"        -> newline
 //!   "new paragraph"   -> blank line
 //!   "bullet point"    -> starts a "- " list item on its own line
-//!   trailing "send it" / "send message" (after a sentence break or comma)
-//!   or a final sentence that is just "send"  -> submit = true, phrase removed
 //!
-//! A command word in the middle of normal speech ("I will send it.") is NOT a
-//! send command: the phrase must start a new sentence/clause.
+//! Send (submit = true, phrase removed), from `Config`:
+//!   - a send phrase ("send", "send it", "send message", "send that") at the
+//!     end of the utterance, after a sentence break (multi-word phrases: or a
+//!     comma). With `send_relaxed` (default) also with no punctuation before
+//!     it ("Sounds good send"), unless the word just before it is in
+//!     `send_blocked_prev` ("I need to send", "Did you send it").
+//!   - a final sentence that is one of `send_final_aliases` ("Sounds good.
+//!     Sent.": Parakeet often hears "send" as "sent").
+//!   - a whole utterance that is one of `send_exact_aliases` ("Seven.", "7"):
+//!     misheard lone "send"s, never matched inside longer speech.
+//!
+//! A command word in the middle of normal speech ("I will send it
+//! tomorrow.") is never a send command.
 //!
 //! Session control (only when `Config::enable_control` is set):
 //!   "stop listening" as the whole utterance, or trailing after a sentence
@@ -44,10 +53,23 @@ pub enum Control {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Phrases that count only as their own final sentence (e.g. "send").
-    pub send_single: Vec<String>,
-    /// Phrases allowed after a sentence break OR a comma (e.g. "send it").
-    pub send_multi: Vec<String>,
+    /// Phrases that send when they end the utterance (case-insensitive).
+    /// Strict rule: after a sentence break; multi-word phrases also after a
+    /// comma. Relaxed rule: see `send_relaxed`.
+    pub send_phrases: Vec<String>,
+    /// Words that send only as the whole utterance, ignoring case, spaces and
+    /// trailing punctuation ("Seven." for a misheard "send").
+    pub send_exact_aliases: Vec<String>,
+    /// Words that send as their own final sentence, like "send" does
+    /// ("Sounds good. Sent.").
+    pub send_final_aliases: Vec<String>,
+    /// Also accept `send_phrases` at the end with no punctuation before them,
+    /// unless the previous word is in `send_blocked_prev`.
+    pub send_relaxed: bool,
+    /// Lowercase words that, right before a send phrase, mark it as normal
+    /// speech for the relaxed rule. Case and punctuation around the word are
+    /// ignored, and a typographic apostrophe counts as "'".
+    pub send_blocked_prev: Vec<String>,
     /// Remove one trailing "." from each bullet line.
     pub strip_bullet_period: bool,
     pub bullet_marker: String,
@@ -66,8 +88,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            send_single: vec!["send".into()],
-            send_multi: vec!["send it".into(), "send message".into(), "send that".into()],
+            send_phrases: strings(&["send", "send it", "send message", "send that"]),
+            send_exact_aliases: strings(&[
+                "send", "sent", "sending", "sin", "sand", "cent", "seven", "7",
+            ]),
+            send_final_aliases: strings(&["send", "sent"]),
+            send_relaxed: true,
+            send_blocked_prev: strings(DEFAULT_BLOCKED_PREV),
             strip_bullet_period: true,
             bullet_marker: "- ".into(),
             enable_send: true,
@@ -76,6 +103,20 @@ impl Default for Config {
             stop_listening: vec!["stop listening".into()],
         }
     }
+}
+
+/// Default `Config::send_blocked_prev`: words after which a trailing "send"
+/// is usually normal speech ("I need to send", "Did you send it").
+pub const DEFAULT_BLOCKED_PREV: &[&str] = &[
+    "to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please",
+    "not", "dont", "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's",
+    "gonna", "going", "want", "need", "have", "had", "has", "did", "do", "does", "i", "you", "we",
+    "they", "he", "she", "it", "me", "us", "them", "who", "the", "a", "an", "my", "your", "this",
+    "that", "and", "then", "also", "or", "but", "if", "so",
+];
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -148,31 +189,72 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\''
 }
 
+/// How a trailing send candidate may follow the speech before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendKind {
+    /// A `send_phrases` entry: strict or relaxed rule.
+    Phrase,
+    /// A `send_final_aliases` entry: its own final sentence only.
+    FinalAlias,
+}
+
 fn split_send(s: &str, cfg: &Config) -> (String, bool) {
     let trimmed = s.trim_end_matches(|c: char| c.is_whitespace() || ".!?,;:".contains(c));
+    let whole = trimmed.trim_start();
+    if cfg
+        .send_exact_aliases
+        .iter()
+        .any(|a| !a.trim().is_empty() && whole.eq_ignore_ascii_case(a.trim()))
+    {
+        return (String::new(), true);
+    }
     let lower = trimmed.to_ascii_lowercase();
 
-    let mut phrases: Vec<(&str, bool)> = Vec::new();
-    for p in &cfg.send_multi {
-        phrases.push((p.as_str(), true));
+    let mut candidates: Vec<(String, SendKind)> = Vec::new();
+    for p in &cfg.send_phrases {
+        candidates.push((p.trim().to_ascii_lowercase(), SendKind::Phrase));
     }
-    for p in &cfg.send_single {
-        phrases.push((p.as_str(), false));
+    for p in &cfg.send_final_aliases {
+        candidates.push((p.trim().to_ascii_lowercase(), SendKind::FinalAlias));
     }
-    phrases.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    candidates.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
 
-    for (p, comma_ok) in phrases {
-        let p_lower = p.to_ascii_lowercase();
-        if p_lower.is_empty() || !lower.ends_with(&p_lower) {
+    for (p, kind) in candidates {
+        if p.is_empty() || !lower.ends_with(&p) {
             continue;
         }
-        let start = lower.len() - p_lower.len();
-        let before = &trimmed[..start];
-        if phrase_boundary_ok(before, comma_ok) {
+        let before = &trimmed[..lower.len() - p.len()];
+        let strict = phrase_boundary_ok(before, kind == SendKind::Phrase && p.contains(' '));
+        let relaxed =
+            kind == SendKind::Phrase && cfg.send_relaxed && relaxed_boundary_ok(before, cfg);
+        if strict || relaxed {
             return (body_before(before), true);
         }
     }
     (s.to_string(), false)
+}
+
+/// The relaxed rule: a send phrase right after a word ("Sounds good send"),
+/// unless that word is in `send_blocked_prev`.
+fn relaxed_boundary_ok(before: &str, cfg: &Config) -> bool {
+    if !before.ends_with(char::is_whitespace) {
+        return false; // glued to the previous word, e.g. "resend"
+    }
+    let prev = match before.split_whitespace().last() {
+        Some(word) => normalize_word(word),
+        None => return true,
+    };
+    !cfg.send_blocked_prev
+        .iter()
+        .any(|b| normalize_word(b) == prev)
+}
+
+/// A word for comparison: lowercase, typographic apostrophe as "'", and no
+/// punctuation around it (a curly "Don't," -> "don't").
+fn normalize_word(word: &str) -> String {
+    word.replace('\u{2019}', "'")
+        .trim_matches(|c: char| !is_word_char(c))
+        .to_lowercase()
 }
 
 /// Whether a command phrase that follows `before` starts its own sentence

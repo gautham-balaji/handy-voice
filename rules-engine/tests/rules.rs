@@ -199,3 +199,130 @@ fn sep(prev: &str, next: &str) -> &'static str { utterance_separator(prev, next,
     assert_eq!(sep("Hello.", " World."), "");
 }
 #[test] fn separator_nothing_for_empty_next() { assert_eq!(sep("Hello.", ""), ""); }
+
+// ---- send robustness (task 08): misheard aliases and the relaxed trailing rule
+fn check(cfg: &Config, cases: &[(&str, &str, bool)]) {
+    for (input, text, submit) in cases {
+        let o = process(input, cfg);
+        assert_eq!((o.text.as_str(), o.submit), (*text, *submit), "input: {input:?}");
+        // `changed` is true exactly when a rule fired; otherwise the input comes back as given.
+        assert_eq!(o.changed, o.submit || o.text != *input, "changed for {input:?}");
+    }
+}
+fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
+
+#[test] fn send_relaxed_trailing_phrase() {
+    check(&Config::default(), &[
+        ("Sounds good send", "Sounds good", true),
+        ("Looks good send it", "Looks good", true),
+        ("On my way send message", "On my way", true),
+        ("Perfect send that.", "Perfect", true),
+        ("Thanks, send it.", "Thanks", true),
+        ("Thanks, send.", "Thanks", true),
+        ("SOUNDS GOOD SEND", "SOUNDS GOOD", true),
+    ]);
+}
+#[test] fn send_relaxed_blocked_by_previous_word() {
+    check(&Config::default(), &[
+        same("I need to send."),
+        same("I will send it tomorrow."),
+        same("Please send it"),
+        same("Don't send"),
+        same("Did you send it"),
+        same("I want to send"),
+        same("Don\u{2019}t send"),
+        same("Could you send that?"),
+        same("Let's send it"),
+        same("I will send it."),
+        same("Remember to send!"),
+        same("And then send"),
+    ]);
+}
+#[test] fn send_exact_aliases_whole_utterance_only() {
+    let cases: Vec<(&str, &str, bool)> = ["Seven.", "seven", "  Seven.  ", "7", "7.", "Sent.", "sent", "Sending!",
+        "Sin.", "Sand", "CENT", "Send.", "send it", "Send message\n"]
+        .iter().map(|i| (*i, "", true)).collect();
+    check(&Config::default(), &cases);
+    check(&Config::default(), &[
+        same("Let's meet at seven."),
+        same("Call me at seven"),
+        same("Meet at 7."),
+        same("I am sending"),
+        same("The sand is warm."),
+        same("Seven seven"),
+        same("That makes sense."),
+        same("Sense."),
+        same("  Call me at seven  "),
+    ]);
+}
+#[test] fn send_final_aliases_after_sentence_break() {
+    check(&Config::default(), &[
+        ("Sounds good. Sent.", "Sounds good.", true),
+        ("Sounds good! Sent", "Sounds good!", true),
+        ("Done?\nSent.", "Done?", true),
+        // Only after a sentence break, like "send" alone (not a comma, not glued to speech).
+        same("Something else, sent."),
+        same("I already sent."),
+        same("It was sent"),
+        // A misheard-only alias is not a final sentence.
+        same("Sounds good. Seven."),
+    ]);
+}
+#[test] fn send_glued_word_is_not_a_command() {
+    check(&Config::default(), &[same("resend"), same("Please resend"), same("Okay resend it")]);
+}
+#[test] fn send_relaxed_with_formatting() {
+    check(&Config::default(), &[
+        ("Hi team new line meeting at five send", "Hi team\nmeeting at five", true),
+        ("Groceries bullet point milk bullet point eggs send", "Groceries\n- milk\n- eggs", true),
+        ("First part new paragraph second part send it", "First part\n\nSecond part", true),
+        ("Seven new line", "Seven\n", false),
+    ]);
+}
+#[test] fn send_relaxed_off_restores_strict_rule() {
+    let strict = Config { send_relaxed: false, ..Config::default() };
+    check(&strict, &[
+        same("Sounds good send"),
+        same("Looks good send it"),
+        same("Thanks, send."),
+        ("Sounds good. Send.", "Sounds good.", true),
+        ("Thanks, send it.", "Thanks", true),
+        ("Send.", "", true),
+        ("Seven.", "", true),
+    ]);
+    // With the aliases emptied too, it is the rule as it was before them.
+    let old = Config { send_exact_aliases: vec![], send_final_aliases: vec![], ..strict };
+    check(&old, &[
+        same("Seven."),
+        same("Sounds good. Sent."),
+        ("Send.", "", true),
+        ("Send it", "", true),
+        ("On my way. Send message.", "On my way.", true),
+        same("I will send it."),
+    ]);
+}
+#[test] fn send_custom_lists() {
+    let c = Config {
+        send_phrases: vec!["submit".into()],
+        send_exact_aliases: vec!["go".into()],
+        send_final_aliases: vec![],
+        send_blocked_prev: vec!["will".into()],
+        ..Config::default()
+    };
+    check(&c, &[
+        ("Looks fine submit", "Looks fine", true),
+        ("Go.", "", true),
+        same("I will submit"),
+        same("Sounds good send"),
+        same("Seven."),
+    ]);
+}
+#[test] fn send_robustness_with_stop_listening() {
+    assert_eq!(ctl("Seven. Stop listening."), (String::new(), true, true, STOP));
+    assert_eq!(ctl("Sounds good send. Stop listening."), ("Sounds good".into(), true, true, STOP));
+    assert_eq!(ctl("Sounds good. Sent. Stop listening."), ("Sounds good.".into(), true, true, STOP));
+    assert_eq!(ctl("I need to send. Stop listening."), ("I need to send.".into(), false, true, STOP));
+    assert_eq!(ctl("Stop listening."), (String::new(), false, true, STOP));
+    assert_eq!(ctl("Sounds good send"), ("Sounds good".into(), true, true, None));
+    assert_eq!(ctl("Let's meet at seven."), ("Let's meet at seven.".into(), false, false, None));
+}
