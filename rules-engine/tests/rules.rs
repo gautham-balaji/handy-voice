@@ -326,3 +326,100 @@ fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
     assert_eq!(ctl("Sounds good send"), ("Sounds good".into(), true, true, None));
     assert_eq!(ctl("Let's meet at seven."), ("Let's meet at seven.".into(), false, false, None));
 }
+
+// ---- rules file: Config::from_json and replacements (task 08)
+use voice_rules::Replacement;
+
+fn json(s: &str) -> Config { Config::from_json(s).unwrap_or_else(|e| panic!("{s}: {e}")) }
+fn repl(from: &str, to: &str) -> Replacement { Replacement { from: from.into(), to: to.into() } }
+
+#[test] fn from_json_empty_object_is_defaults() {
+    assert_eq!(json("{}"), Config::default());
+    assert_eq!(json(" { } \n"), Config::default());
+}
+#[test] fn from_json_overrides_only_given_keys() {
+    let c = json(r#"{"send_relaxed": false, "send_exact_aliases": ["seven"]}"#);
+    assert_eq!(c, Config { send_relaxed: false, send_exact_aliases: vec!["seven".into()], ..Config::default() });
+    let c = json(r#"{
+        "send_phrases": ["send", "submit"], "send_final_aliases": [], "send_blocked_prev": ["to"],
+        "stop_phrases": ["end session"], "replacements": [{"from": "go two", "to": "go to"}]
+    }"#);
+    assert_eq!(c, Config {
+        send_phrases: vec!["send".into(), "submit".into()],
+        send_final_aliases: vec![],
+        send_blocked_prev: vec!["to".into()],
+        stop_listening: vec!["end session".into()],
+        replacements: vec![repl("go two", "go to")],
+        ..Config::default()
+    });
+}
+#[test] fn from_json_ignores_unknown_keys() {
+    assert_eq!(json(r#"{"comment": "mine", "future_key": [1, 2], "send_relaxed": true}"#), Config::default());
+    // Keys the file does not offer keep their defaults even if named.
+    assert_eq!(json(r#"{"enable_control": true, "bullet_marker": "* "}"#), Config::default());
+}
+#[test] fn from_json_rejects_invalid_files() {
+    for bad in ["", "{", "not json", "[1, 2]", "\"send\"", "null", r#"{"send_relaxed": "yes"}"#,
+        r#"{"send_phrases": "send"}"#, r#"{"send_phrases": ["send", 7]}"#, r#"{"stop_phrases": null}"#,
+        r#"{"replacements": {"from": "a", "to": "b"}}"#, r#"{"replacements": [{"from": "a"}]}"#,
+        r#"{"replacements": [{"from": "a", "to": 2}]}"#, r#"{"replacements": ["a"]}"#] {
+        assert!(Config::from_json(bad).is_err(), "accepted {bad:?}");
+    }
+}
+#[test] fn from_json_error_names_the_problem_not_the_content() {
+    let e = Config::from_json(r#"{"send_phrases": "my secret phrase"}"#).unwrap_err();
+    assert!(e.contains("send_phrases") && !e.contains("secret"), "{e}");
+    let e = Config::from_json("{\"send_relaxed\": tru").unwrap_err();
+    assert!(e.contains("line 1"), "{e}");
+}
+#[test] fn from_json_config_drives_the_rules() {
+    let c = json(r#"{"send_relaxed": false}"#);
+    assert!(!process("Sounds good send", &c).submit);
+    let c = json(r#"{"stop_phrases": ["end session"]}"#);
+    let c = Config { enable_control: true, ..c };
+    assert_eq!(process("Thanks. End session.", &c).control, Some(voice_rules::Control::StopListening));
+}
+
+fn with_repl(list: Vec<Replacement>) -> Config { Config { replacements: list, ..Config::default() } }
+#[test] fn replacements_whole_phrase_case_insensitive() {
+    let c = with_repl(vec![repl("go two", "go to"), repl("gautam", "Gautham")]);
+    check(&c, &[
+        ("Let's go two the store", "Let's go to the store", false),
+        ("GO TWO bed. Go two work.", "go to bed. go to work.", false),
+        ("Hi Gautam, thanks.", "Hi Gautham, thanks.", false),
+        same("Let's go twofold"),
+        same("I forgo two things"),
+        same("Gautama"),
+    ]);
+}
+#[test] fn replacements_run_in_order_before_commands() {
+    let c = with_repl(vec![repl("sand it", "send it"), repl("stop listing", "stop listening")]);
+    check(&c, &[("Looks good. Sand it.", "Looks good.", true)]);
+    let c = Config { enable_control: true, ..c };
+    let o = process("Thanks. Stop listing.", &c);
+    assert_eq!((o.text.as_str(), o.control), ("Thanks.", Some(voice_rules::Control::StopListening)));
+    // A later replacement sees the earlier one's output.
+    let c = with_repl(vec![repl("a", "b"), repl("b", "c")]);
+    check(&c, &[("a b", "c c", false)]);
+}
+#[test] fn replacements_alone_keep_surrounding_whitespace_and_report_changed() {
+    let c = with_repl(vec![repl("go two", "go to")]);
+    let o = process("  go two bed \n", &c);
+    assert_eq!((o.text.as_str(), o.submit, o.changed), ("  go to bed \n", false, true));
+    let o = process("nothing here", &c);
+    assert_eq!((o.text.as_str(), o.changed), ("nothing here", false));
+}
+#[test] fn replacements_edge_cases() {
+    // Empty "from" is ignored; replacing with the same text changes nothing.
+    check(&with_repl(vec![repl("", "x"), repl("  ", "x")]), &[same("hello there")]);
+    check(&with_repl(vec![repl("hello", "hello")]), &[same("hello there")]);
+    // Punctuation at the edge of a phrase needs no word boundary there.
+    check(&with_repl(vec![repl("e.g.", "for example")]), &[("Fruit, e.g. apples", "Fruit, for example apples", false)]);
+    // Unicode text around a match is kept intact.
+    check(&with_repl(vec![repl("cafe", "café")]), &[("Ünï cafe ünï", "Ünï café ünï", false)]);
+}
+#[test] fn replacements_off_when_formatting_is_off() {
+    let c = Config { enable_formatting: false, enable_control: true, ..with_repl(vec![repl("go two", "go to")]) };
+    let o = process("go two bed", &c);
+    assert_eq!((o.text.as_str(), o.changed), ("go two bed", false));
+}

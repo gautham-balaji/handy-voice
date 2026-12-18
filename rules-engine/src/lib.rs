@@ -1,5 +1,6 @@
 //! voice-rules: deterministic rules that turn a raw dictation transcript into
-//! formatted text plus an optional "submit" flag. No dependencies, no I/O.
+//! formatted text plus an optional "submit" flag. No I/O; the one dependency,
+//! serde_json, reads a rules file's text in `Config::from_json`.
 //!
 //! Spoken commands (case-insensitive, whole words):
 //!   "new line"        -> newline
@@ -25,8 +26,12 @@
 //!   break or comma  -> control = Some(StopListening), phrase removed.
 //!   Mid-sentence ("I will stop listening to it") is plain text.
 //!
+//! Replacements (`Config::replacements`, from the rules file) correct whole
+//! phrases before any command is looked for, e.g. "go two" -> "go to".
+//!
 //! When no command fires, the input is returned exactly as given (whitespace
-//! included) and `Output::changed` is false.
+//! included), apart from replacements, and `Output::changed` is false unless a
+//! replacement changed it.
 //!
 //! Session mode pastes one utterance after another; `utterance_separator`
 //! says what goes between them.
@@ -51,7 +56,7 @@ pub enum Control {
     StopListening,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// Phrases that send when they end the utterance (case-insensitive).
     /// Strict rule: after a sentence break; multi-word phrases also after a
@@ -83,6 +88,17 @@ pub struct Config {
     pub enable_control: bool,
     /// Phrases that end a session (same boundary rule as "send it").
     pub stop_listening: Vec<String>,
+    /// Whole-phrase corrections applied before any command is looked for, in
+    /// order. Only with `enable_formatting`.
+    pub replacements: Vec<Replacement>,
+}
+
+/// A whole-phrase text correction: every `from` (ASCII case-insensitive, not
+/// inside a longer word) becomes `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub from: String,
+    pub to: String,
 }
 
 impl Default for Config {
@@ -101,8 +117,76 @@ impl Default for Config {
             enable_formatting: true,
             enable_control: false,
             stop_listening: vec!["stop listening".into()],
+            replacements: Vec::new(),
         }
     }
+}
+
+impl Config {
+    /// Reads a rules file: a flat JSON object with any of the keys
+    /// `send_exact_aliases`, `send_final_aliases`, `send_phrases`,
+    /// `send_blocked_prev`, `stop_phrases` (lists of strings), `send_relaxed`
+    /// (bool) and `replacements` (a list of `{"from": ..., "to": ...}`).
+    /// Missing keys keep their defaults and unknown keys are ignored. Invalid
+    /// JSON or a key of the wrong type is an error; the message names the
+    /// problem (and a line and column), never the file's values.
+    pub fn from_json(json: &str) -> Result<Config, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "the rules file must be a JSON object".to_string())?;
+        let mut cfg = Config::default();
+        for (key, field) in [
+            ("send_exact_aliases", &mut cfg.send_exact_aliases),
+            ("send_final_aliases", &mut cfg.send_final_aliases),
+            ("send_phrases", &mut cfg.send_phrases),
+            ("send_blocked_prev", &mut cfg.send_blocked_prev),
+            ("stop_phrases", &mut cfg.stop_listening),
+        ] {
+            if let Some(v) = obj.get(key) {
+                *field = string_list(key, v)?;
+            }
+        }
+        if let Some(v) = obj.get("send_relaxed") {
+            cfg.send_relaxed = v
+                .as_bool()
+                .ok_or_else(|| "send_relaxed must be true or false".to_string())?;
+        }
+        if let Some(v) = obj.get("replacements") {
+            cfg.replacements = replacement_list(v)?;
+        }
+        Ok(cfg)
+    }
+}
+
+fn string_list(key: &str, v: &serde_json::Value) -> Result<Vec<String>, String> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| format!("{key} must be a list of strings"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("{key} must be a list of strings"))
+        })
+        .collect()
+}
+
+fn replacement_list(v: &serde_json::Value) -> Result<Vec<Replacement>, String> {
+    const SHAPE: &str = "replacements must be a list of {\"from\": \"...\", \"to\": \"...\"}";
+    let items = v.as_array().ok_or_else(|| SHAPE.to_string())?;
+    items
+        .iter()
+        .map(|item| {
+            let text = |k: &str| item.get(k).and_then(|x| x.as_str()).map(str::to_string);
+            match (text("from"), text("to")) {
+                (Some(from), Some(to)) => Ok(Replacement { from, to }),
+                _ => Err(SHAPE.to_string()),
+            }
+        })
+        .collect()
 }
 
 /// Default `Config::send_blocked_prev`: words after which a trailing "send"
@@ -153,10 +237,16 @@ pub fn utterance_separator(prev: &str, next: &str, cfg: &Config) -> &'static str
 }
 
 pub fn process(input: &str, cfg: &Config) -> Output {
-    let (rest, control) = if cfg.enable_control {
-        split_control(input.trim(), cfg)
+    let replaced = if cfg.enable_formatting {
+        apply_replacements(input, &cfg.replacements)
     } else {
-        (input.trim().to_string(), None)
+        None
+    };
+    let source = replaced.as_deref().unwrap_or(input);
+    let (rest, control) = if cfg.enable_control {
+        split_control(source.trim(), cfg)
+    } else {
+        (source.trim().to_string(), None)
     };
     let (body, submit) = if cfg.enable_formatting && cfg.enable_send {
         split_send(&rest, cfg)
@@ -169,11 +259,12 @@ pub fn process(input: &str, cfg: &Config) -> Output {
         (body, false)
     };
     if !submit && !formatted && control.is_none() {
-        // No rule fired: leave the text exactly as given, whitespace included.
+        // No command fired: leave the text as given, whitespace included
+        // (with any replacements made).
         return Output {
-            text: input.to_string(),
+            text: source.to_string(),
             submit: false,
-            changed: false,
+            changed: replaced.is_some(),
             control: None,
         };
     }
@@ -187,6 +278,53 @@ pub fn process(input: &str, cfg: &Config) -> Output {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\''
+}
+
+/// Applies `list` in order; `None` when the text did not change.
+fn apply_replacements(text: &str, list: &[Replacement]) -> Option<String> {
+    let mut out: Option<String> = None;
+    for r in list {
+        let from = r.from.trim();
+        if from.is_empty() {
+            continue;
+        }
+        if let Some(next) = replace_phrase(out.as_deref().unwrap_or(text), from, &r.to) {
+            out = Some(next);
+        }
+    }
+    out.filter(|o| o != text)
+}
+
+/// Replaces every whole-phrase `from` in `text`: ASCII case-insensitive, and
+/// where the phrase starts or ends with a word character, not glued to a
+/// neighbouring word. `None` when there is no match.
+fn replace_phrase(text: &str, from: &str, to: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let needle = from.to_ascii_lowercase();
+    let word_start = needle.starts_with(is_word_char);
+    let word_end = needle.ends_with(is_word_char);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while let Some(pos) = lower[i..].find(&needle) {
+        let start = i + pos;
+        let end = start + needle.len();
+        let ok_before = !word_start || !lower[..start].ends_with(is_word_char);
+        let ok_after = !word_end || !lower[end..].starts_with(is_word_char);
+        if ok_before && ok_after {
+            out.push_str(&text[copied..start]);
+            out.push_str(to);
+            copied = end;
+            i = end;
+        } else {
+            i = start + lower[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 /// How a trailing send candidate may follow the speech before it.
