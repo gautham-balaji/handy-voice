@@ -89,6 +89,24 @@ a pause, then pastes nothing and presses Enter. Add only words you rarely say on
 The second entry shows that replacements run before the commands: "Thanks. Stop listing." then ends the
 session. A replacement changes only what is pasted; Handy's history keeps the raw transcript.
 
+## Tuning checklist
+
+1. Run `python scripts\history_peek.py --last 300` from the handy-voice folder. It reads a temporary copy of
+   Handy's history and prints recent utterances with a send-like ending, short utterances and to/two hits.
+2. In section A ("send-like tails"), find the utterances where you meant "send" but Enter was not pressed.
+   History keeps the raw transcript, so you see exactly what the recognizer heard.
+3. Add a misheard word to the file **only if it is not an ordinary word you dictate**. "sent" or "sending" on
+   its own is safe; "seven", "sand" or "cent" are risky (see the section on mishearing a lone "send"). To
+   stop a word from blocking a send, remove it from your copy of `send_blocked_prev`; to stop a false send,
+   add the word before "send" to it.
+4. Turn on debug logging and watch for `send_candidate_rejected` lines:
+   - `reason=prev_blocked`: the relaxed rule saw a send phrase but the word before it is in
+     `send_blocked_prev`. Frequent ones for sends you meant suggest a blocklist word you use before "send".
+   - `reason=no_break`: a sentence break (or comma) was missing, as in "..., sent." Saying "send" (not
+     "sent") or pausing before it usually helps.
+   - `reason=not_alone`: an exact-only alias ended a longer sentence; this is expected and needs no change.
+5. Change one thing at a time, dictate for a day, and run the peek again.
+
 ## Mistakes in the file
 
 If the file is not valid JSON, or a key has the wrong type (for example `"send_relaxed": "yes"`), Handy logs
