@@ -1,7 +1,7 @@
 From 78de35590c328c9c0b4f507821fd91390859cd8f Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:23:14 +0530
-Subject: [PATCH 05/16] feat: pure segmenter that cuts a session recording at
+Subject: [PATCH 05/19] feat: pure segmenter that cuts a session recording at
  pauses
 
 Fed one VAD decision per frame. Cuts after session_silence_ms of silence

@@ -1,7 +1,7 @@
 From 3276c63a5e92e70d83c332c4ba455ec30bbed518 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:47:30 +0530
-Subject: [PATCH 09/16] feat: session indicator overrides for overlay and beeps
+Subject: [PATCH 09/19] feat: session indicator overrides for overlay and beeps
 
 A live hands-free session shows the overlay even with overlay_style None
 and returns to the recording pill after a notice instead of hiding.

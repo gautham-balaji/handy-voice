@@ -1,0 +1,24 @@
+From 143230f244e7ef22442ab286c02058142412296b Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:17:34 +0530
+Subject: [PATCH 19/19] docs: point the README at the voice layer
+
+---
+ README.md | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/README.md b/README.md
+index 3e38e8cf..1d1bc3f4 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,7 @@
+ # Handy
+ 
++This fork adds an offline voice layer; see voice/README.md.
++
+ [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/invite/WVBeWsNXK4)
+ 
+ **A free, open source, and extensible speech-to-text application that works completely offline.**
+-- 
+2.48.1.windows.1
+

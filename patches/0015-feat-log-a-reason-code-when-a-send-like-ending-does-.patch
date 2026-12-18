@@ -1,7 +1,7 @@
 From 5946efcb03e6853db27054845c71a1b233cf1e7b Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 18:37:43 +0530
-Subject: [PATCH 15/16] feat: log a reason code when a send-like ending does
+Subject: [PATCH 15/19] feat: log a reason code when a send-like ending does
  not send
 
 One debug line, send_candidate_rejected reason=<code>, never transcript text.
