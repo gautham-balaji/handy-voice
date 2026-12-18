@@ -1,3 +1,6 @@
 handy-upstream/
 node_modules/
 target/
+CLAUDE.md
+.claude/
+docs/prompts/
