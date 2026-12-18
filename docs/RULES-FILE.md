@@ -1,0 +1,82 @@
+# The voice-rules file
+
+Handy (the handy-voice build) reads an optional file, `voice-rules.json`, that changes which words count as
+"send" and "stop listening", and fixes phrases the model keeps mishearing. Without the file, the built-in
+defaults apply.
+
+## Where it goes
+
+`voice-rules.json` in Handy's app data folder, next to `settings_store.json` and `history.db`:
+
+- Normal install: `%APPDATA%\com.pais.handy\voice-rules.json`
+- Portable install: the portable `Data` folder.
+
+Handy checks the file's modification time and size before each utterance and reads it again only when they
+change, so edits apply to the next thing you say, with no restart. The file is only used while voice rules
+(`voice_rules_enabled`) or session mode are on.
+
+## Complete example (these are the defaults)
+
+Every key is optional: a missing key keeps its default, and unknown keys are ignored. This file behaves exactly
+like having no file at all.
+
+```json
+{
+  "send_phrases": ["send", "send it", "send message", "send that"],
+  "send_relaxed": true,
+  "send_blocked_prev": [
+    "to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please",
+    "not", "dont", "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's",
+    "gonna", "going", "want", "need", "have", "had", "has", "did", "do", "does", "i", "you", "we",
+    "they", "he", "she", "it", "me", "us", "them", "who", "the", "a", "an", "my", "your", "this",
+    "that", "and", "then", "also", "or", "but", "if", "so"
+  ],
+  "send_final_aliases": ["send", "sent"],
+  "send_exact_aliases": ["send", "sent", "sending", "sin", "sand", "cent", "seven", "7"],
+  "stop_phrases": ["stop listening"],
+  "replacements": []
+}
+```
+
+## What each key does
+
+All matching ignores case. "Send" means: remove the phrase, paste the rest, then press the submit key.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `send_phrases` | list of strings | Phrases that send when they **end** the utterance. Always after a sentence break ("Sounds good. Send."); multi-word phrases also after a comma ("Thanks, send it."). |
+| `send_relaxed` | true / false | Also accept a `send_phrases` entry at the end with **no** punctuation before it ("Sounds good send"), unless the word just before it is in `send_blocked_prev`. `false` restores the strict rule above. |
+| `send_blocked_prev` | list of strings | Lowercase words that, right before a send phrase, mean it is ordinary speech for the relaxed rule: "I need **to** send", "Did **you** send it", "**Please** send it". Punctuation around the word is ignored. |
+| `send_final_aliases` | list of strings | Words that send as their own final sentence, like "send" does: "Sounds good. Sent." Not after a comma ("..., sent." stays text). |
+| `send_exact_aliases` | list of strings | Words that send only when they are the **whole** utterance (ignoring spaces and trailing punctuation): a lone "Seven." is a misheard "send". Never used inside longer speech, so "Let's meet at seven." stays as it is. |
+| `stop_phrases` | list of strings | Phrases that end a hands-free session, as the whole utterance or after a sentence break or comma ("Thanks. Stop listening."). Heard in session mode even when voice rules are off. |
+| `replacements` | list of `{"from": "...", "to": "..."}` | Whole-phrase corrections applied first, in order, before any command is looked for. `from` matches case-insensitively and never inside a longer word. Only while voice rules are on. |
+
+### Replacements example
+
+```json
+{
+  "replacements": [
+    { "from": "gautam", "to": "Gautham" },
+    { "from": "stop listing", "to": "stop listening" }
+  ]
+}
+```
+
+The second entry shows that replacements run before the commands: "Thanks. Stop listing." then ends the
+session. A replacement changes only what is pasted; Handy's history keeps the raw transcript.
+
+## Mistakes in the file
+
+If the file is not valid JSON, or a key has the wrong type (for example `"send_relaxed": "yes"`), Handy logs
+one warning with the error (and its line and column, never the file's contents) and uses the defaults until
+the file changes.
+
+## Restoring the defaults
+
+Delete `voice-rules.json` (or rename it). The next utterance uses the built-in defaults.
+
+## Notes
+
+- The standalone `voice-rules` hook program (`rules-engine/src/bin`) does not read this file; it always uses
+  the defaults.

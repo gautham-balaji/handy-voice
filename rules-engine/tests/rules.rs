@@ -423,3 +423,18 @@ fn with_repl(list: Vec<Replacement>) -> Config { Config { replacements: list, ..
     let o = process("go two bed", &c);
     assert_eq!((o.text.as_str(), o.changed), ("go two bed", false));
 }
+
+// The complete example in docs/RULES-FILE.md is exactly the defaults; its replacements example parses.
+fn doc_json_blocks() -> Vec<&'static str> {
+    include_str!("../../docs/RULES-FILE.md").split("```json").skip(1)
+        .map(|rest| rest.split("```").next().unwrap()).collect()
+}
+#[test] fn rules_file_doc_example_is_the_defaults() {
+    let blocks = doc_json_blocks();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(json(blocks[0]), Config::default());
+    let c = json(blocks[1]);
+    assert_eq!(c.replacements, vec![repl("gautam", "Gautham"), repl("stop listing", "stop listening")]);
+    let c = Config { enable_control: true, ..c };
+    assert_eq!(process("Thanks. Stop listing.", &c).control, Some(voice_rules::Control::StopListening));
+}
