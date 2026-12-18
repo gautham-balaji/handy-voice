@@ -1,7 +1,7 @@
 From 3bdfe439f0507b5e04869e2d35d2293a09539ea9 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:42:52 +0530
-Subject: [PATCH 01/19] feat: run the transcription hook on Windows
+Subject: [PATCH 01/31] feat: run the transcription hook on Windows
 
 Windows can't run the extension-less `hooks/transcription`, so the hook
 was unusable there. On Windows, look for transcription.exe, .cmd, .bat

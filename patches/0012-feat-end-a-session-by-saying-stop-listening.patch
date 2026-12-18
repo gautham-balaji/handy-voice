@@ -1,7 +1,7 @@
 From ffb12001e36b95ac386aa82b1002cbd476f20b95 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 01:01:05 +0530
-Subject: [PATCH 12/19] feat: end a session by saying "stop listening"
+Subject: [PATCH 12/31] feat: end a session by saying "stop listening"
 
 Session utterances run the voice rules with control on, so "stop
 listening" (alone, or after a sentence break) is recognized even with

@@ -1,7 +1,7 @@
 From 4d373ca54fd61baee82ad765bd48255152381391 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 23:12:39 +0530
-Subject: [PATCH 04/19] feat: log voice-rules changed flag
+Subject: [PATCH 04/31] feat: log voice-rules changed flag
 
 The engine now reports whether any rule fired and returns untouched
 text otherwise; log that flag instead of comparing strings.

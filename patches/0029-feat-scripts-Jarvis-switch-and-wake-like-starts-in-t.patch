@@ -1,0 +1,257 @@
+From 613b8a6d54e06ac74286e101fbe5f08f3113d67b Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 00:20:55 +0530
+Subject: [PATCH 29/31] feat(scripts): -Jarvis switch and wake-like starts in
+ the history peek
+
+---
+ voice/scripts/history_peek.py | 77 +++++++++++++++++++++++++++++++----
+ voice/scripts/voice-rules.ps1 | 32 +++++++++++++--
+ 2 files changed, 96 insertions(+), 13 deletions(-)
+
+diff --git a/voice/scripts/history_peek.py b/voice/scripts/history_peek.py
+index feedf7fc..61d7d114 100644
+--- a/voice/scripts/history_peek.py
++++ b/voice/scripts/history_peek.py
+@@ -5,12 +5,16 @@ Prints, for the most recent dictations in Handy's history database:
+   A. send-like tails: a word like send/sent/seven/7/... in the last 6 words
+   B. short utterances: 3 words or fewer (often a lone "Send.")
+   C. to/two: a 6-word window around each "2", "two", "to" or "too"
++  D. wake-like starts: the raw transcript starts with "Jarvis" or a spelling
++     the recognizer may produce for it ("Travis", "Jervis", ...), optionally
++     after "hey", "hi", "ok", "okay", "yo" or "what's up", with a count per
++     spelling (Jarvis voice commands, to tune jarvis_name_aliases by hand)
+ 
+ Privacy: the original database is never opened. It is copied (with any
+ -wal/-shm/-journal sidecars) to a temp dir, the copy is opened read-only, and
+ the copy is deleted at the end. Sections A and B print only the last 12 words
+-of an utterance; section C prints only the window around each hit. Output goes
+-to the console only. No network.
++of an utterance; section C prints only the window around each hit; section D
++only the first 8 words. Output goes to the console only. No network.
+ 
+ What history holds (src-tauri/src/managers/history.rs):
+ transcription_history.transcription_text is the raw transcript, and
+@@ -45,6 +49,15 @@ SHORT_WORDS = 3  # section B: utterances of at most this many words
+ SHOW_WORDS = 12  # sections A and B print at most this many final words
+ WINDOW_BEFORE, WINDOW_AFTER = 3, 2  # section C: 3 + hit + 2 = 6 words
+ MAX_C_HITS = 40
++# Section D: "Jarvis" and the spellings a recognizer may hear for it (design
++# note 6). Never added to the wake phrases automatically.
++WAKE_NAMES = ("jarvis", "jervis", "travis", "javis", "jarvas", "service", "davis", "harvest",
++              "garvis")
++WAKE_START = re.compile(
++    r"^(?:hey|hi|ok|okay|yo|what'?s\s+up)?\W*(" + "|".join(WAKE_NAMES) + r")(?![\w'])",
++    re.IGNORECASE,
++)
++FIRST_WORDS = 8  # section D prints at most this many first words
+ STRIP = string.punctuation + "\u2018\u2019\u201c\u201d\u2026"
+ 
+ 
+@@ -65,6 +78,18 @@ def last_words(words, n):
+     return ("... " + shown) if len(words) > n else shown
+ 
+ 
++def first_words(words, n):
++    shown = " ".join(words[:n])
++    return (shown + " ...") if len(words) > n else shown
++
++
++def wake_name(raw: str):
++    """The wake-like spelling `raw` starts with ("travis"), or None."""
++    text = raw.replace("\u2019", "'").lstrip(STRIP + " \t\n")
++    match = WAKE_START.match(text)
++    return match.group(1).lower() if match else None
++
++
+ def local_time(ts) -> str:
+     try:
+         return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+@@ -108,8 +133,9 @@ def read_rows(copy: Path, last: int):
+ 
+ 
+ def peek(rows, out) -> dict:
+-    """Prints the three sections for `rows`; returns the counts."""
+-    section_a, section_b, section_c = [], [], []
++    """Prints the four sections for `rows`; returns the counts."""
++    section_a, section_b, section_c, section_d = [], [], [], []
++    d_names = {}
+     c_hits = 0
+     empty = 0
+     for entry_id, ts, raw, post in rows:
+@@ -125,6 +151,12 @@ def peek(rows, out) -> dict:
+             empty += 1
+             continue
+         head = f"#{entry_id}  {local_time(ts)}  pp:{pp:<7}  "
++        # Jarvis commands are found on the raw transcript, before any
++        # post-processing, so section D reads the raw text.
++        name = wake_name(raw)
++        if name:
++            d_names[name] = d_names.get(name, 0) + 1
++            section_d.append(head + first_words(raw.split(), FIRST_WORDS))
+         if any(SEND_LIKE.match(norm(w)) for w in words[-TAIL_WORDS:]):
+             section_a.append(head + last_words(words, SHOW_WORDS))
+         if len(words) <= SHORT_WORDS:
+@@ -164,8 +196,17 @@ def peek(rows, out) -> dict:
+             head, marked = item
+             print(f"  {head}{marked}", file=out)
+ 
++    spellings = ", ".join(f"{n} {c}" for n, c in sorted(d_names.items(), key=lambda x: (-x[1], x[0])))
++    print(
++        f"\n== D. wake-like starts: {len(section_d)} entries"
++        + (f" ({spellings})" if spellings else ""),
++        file=out,
++    )
++    for line in section_d:
++        print("  " + line, file=out)
++
+     return {"scanned": len(rows), "empty": empty, "a": len(section_a), "b": len(section_b),
+-            "c_entries": c_entries, "c_hits": c_hits}
++            "c_entries": c_entries, "c_hits": c_hits, "d": len(section_d), "d_names": d_names}
+ 
+ 
+ def run(db: Path, last: int, out) -> dict:
+@@ -224,6 +265,12 @@ FAKE = [
+     ("Yes", None, None),                                      # 10: B
+     ("the meeting is at two", "The meeting is at 2.", None),  # 11: C, pp differs
+     ("send send send", None, "notes.wav"),                    # 12: file, excluded
++    ("Hey, Jarvis. Scroll down.", None, None),                # 13: D jarvis
++    ("Jarvis.", None, None),                                  # 14: D jarvis, B
++    ("What\u2019s up, Travis, new tab", None, None),          # 15: D travis
++    ("I told Jarvis about the trip", None, None),             # 16: none (not at the start)
++    ("Okay service press enter now and then some more words here", "Okay.", None),  # 17: D raw, B pp
++    ("Jarvis's car is red", None, None),                      # 18: none (possessive)
+ ]
+ 
+ 
+@@ -262,8 +309,10 @@ def selftest() -> int:
+         print(text)
+ 
+         a, b, c = section(text, "A"), section(text, "B"), section(text, "C")
++        d = section(text, "D")
+         checks = [
+-            (counts == {"scanned": 11, "empty": 0, "a": 6, "b": 3, "c_entries": 4, "c_hits": 5},
++            (counts == {"scanned": 17, "empty": 0, "a": 6, "b": 5, "c_entries": 4, "c_hits": 5,
++                        "d": 4, "d_names": {"jarvis": 2, "travis": 1, "service": 1}},
+              f"counts {counts}"),
+             ("#1 " in a and "Sounds good send" in a, "A has 'Sounds good send'"),
+             ("#2 " in a and "Send." in a, "A has 'Send.'"),
+@@ -274,13 +323,23 @@ def selftest() -> int:
+              "A truncates to the last 12 words"),
+             ("I was thinking" not in text, "earlier words of a long utterance are not printed"),
+             ("#9 " not in text, "an utterance with no hit is not printed"),
+-            ("#1 " in b and "#2 " in b and "#10 " in b, "B has the three short utterances"),
++            ("#1 " in b and "#2 " in b and "#10 " in b and "#14 " in b and "#17 " in b,
++             "B has the five short utterances (#17 by its post-processed text)"),
+             ("go [2] the store" in c, "C has 'go [2] the store'"),
+             ("I want [to] go too" in c and "want to go [too]" in c, "C marks each hit"),
+             ("#11 " in c and "pp:differs" in c and "at [2.]" in c,
+              "C uses the post-processed text and flags it"),
+             ("pp:none" in a, "no post-processing is flagged as none"),
+             ("send send send" not in text and "#12 " not in text, "file transcriptions are excluded"),
++            ("(jarvis 2, service 1, travis 1)" in d, "D counts each spelling"),
++            ("#13 " in d and "Hey, Jarvis. Scroll down." in d, "D has 'Hey, Jarvis'"),
++            ("#14 " in d and "#15 " in d and "Travis, new tab" in d,
++             "D has a lone 'Jarvis.' and 'What's up, Travis' (curly apostrophe)"),
++            ("#16 " not in d, "D skips 'Jarvis' later in the sentence"),
++            ("#18 " not in d, "D skips a possessive 'Jarvis's'"),
++            ("Okay service press enter now and then some ..." in d,
++             "D uses the raw text and prints only the first 8 words"),
++            ("more words here" not in text, "words after the first 8 are not printed"),
+             (hashlib.sha256(db.read_bytes()).hexdigest() == before, "the source database is unchanged"),
+             (set(Path(tempfile.gettempdir()).glob("history_peek_*")) == temps_before,
+              "the temp copy was deleted"),
+@@ -288,8 +347,8 @@ def selftest() -> int:
+         # --last keeps only the newest dictations.
+         small = io.StringIO()
+         small_counts = run(db, 3, small)
+-        checks.append((small_counts["scanned"] == 3 and "#11 " in small.getvalue()
+-                       and "#1 " not in small.getvalue(), "--last 3 sees only #9-#11"))
++        checks.append((small_counts["scanned"] == 3 and "#17 " in small.getvalue()
++                       and "#15 " not in small.getvalue(), "--last 3 sees only #16-#18"))
+ 
+         failed = [name for ok, name in checks if not ok]
+         for ok, name in checks:
+diff --git a/voice/scripts/voice-rules.ps1 b/voice/scripts/voice-rules.ps1
+index c7db7c75..e35c8a75 100644
+--- a/voice/scripts/voice-rules.ps1
++++ b/voice/scripts/voice-rules.ps1
+@@ -1,17 +1,20 @@
+ <#
+ .SYNOPSIS
+-  Turns the handy-voice rules, or hands-free session mode, on or off in
+-  Handy's settings file.
++  Turns the handy-voice rules, hands-free session mode, or Jarvis voice
++  commands on or off in Handy's settings file.
+ 
+ .DESCRIPTION
+   Sets settings.voice_rules_enabled (or, with -Session,
+-  settings.session_mode_enabled) in %APPDATA%\com.pais.handy\settings_store.json.
++  settings.session_mode_enabled; with -Jarvis, settings.jarvis_enabled) in
++  %APPDATA%\com.pais.handy\settings_store.json.
+   Handy must not be running (it would overwrite the file). Makes a timestamped
+   backup first, keeps every other key, and writes UTF-8 without a BOM.
+   Stock Handy never writes either key. If it is missing, -On adds it (Handy
+   reads a missing key as false) and -Off changes nothing.
+   Session mode only starts with Toggle activation; -Session -On warns (and
+   changes nothing else) when activation is set to something else.
++  Jarvis commands send real keystrokes and mouse-wheel events; -Jarvis -On
++  prints a reminder to follow the manual test plan first.
+ 
+ .EXAMPLE
+   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On
+@@ -21,6 +24,10 @@
+   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On
+ .EXAMPLE
+   powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -Off
++.EXAMPLE
++  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On
++.EXAMPLE
++  powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -Off
+ #>
+ [CmdletBinding()]
+ param(
+@@ -33,6 +40,9 @@ param(
+     # Flip session_mode_enabled instead of voice_rules_enabled.
+     [switch]$Session,
+ 
++    # Flip jarvis_enabled (Jarvis voice commands) instead of voice_rules_enabled.
++    [switch]$Jarvis,
++
+     # Settings file to edit. Defaults to Handy's; override only for testing.
+     [string]$SettingsPath = (Join-Path $env:APPDATA 'com.pais.handy\settings_store.json')
+ )
+@@ -40,8 +50,18 @@ param(
+ $ErrorActionPreference = 'Stop'
+ Set-StrictMode -Version Latest
+ 
++if ($Session -and $Jarvis) {
++    throw "Use -Session or -Jarvis, not both. Nothing changed."
++}
++
+ $want = [bool]$On
+-$key = if ($Session) { 'session_mode_enabled' } else { 'voice_rules_enabled' }
++$key = if ($Session) {
++    'session_mode_enabled'
++} elseif ($Jarvis) {
++    'jarvis_enabled'
++} else {
++    'voice_rules_enabled'
++}
+ 
+ # 1. Handy rewrites this file while running, so refuse instead of racing it.
+ $running = @(Get-Process -Name 'handy' -ErrorAction SilentlyContinue)
+@@ -83,6 +103,10 @@ if ($Session -and $want) {
+     }
+ }
+ 
++if ($Jarvis -and $want) {
++    Write-Warning "Jarvis commands send real keystrokes and mouse-wheel events. Test them as docs\JARVIS-TEST-PLAN.md says (a new Notepad window and a blank browser tab only). To turn them off, quit Handy and run this script with -Jarvis -Off."
++}
++
+ $hasKey = $settings.PSObject.Properties.Name -contains $key
+ if ($hasKey) {
+     $before = $settings.$key
+-- 
+2.48.1.windows.1
+

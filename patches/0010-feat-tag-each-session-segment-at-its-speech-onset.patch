@@ -1,7 +1,7 @@
 From 5105ec1d08f9828cd58f5840fbe48c33e0854631 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:49:26 +0530
-Subject: [PATCH 10/19] feat: tag each session segment at its speech onset
+Subject: [PATCH 10/31] feat: tag each session segment at its speech onset
 
 with_segments() takes an optional OnsetProbe, asked once when an
 utterance's first speech arrives; its answer travels with the Segment.

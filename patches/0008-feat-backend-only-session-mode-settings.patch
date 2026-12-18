@@ -1,7 +1,7 @@
 From 6b7f267feebec7a50c7dcfc740865fb149abc5e9 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:32:14 +0530
-Subject: [PATCH 08/19] feat: backend-only session mode settings
+Subject: [PATCH 08/31] feat: backend-only session mode settings
 
 session_mode_enabled (false), session_silence_ms (1200),
 session_min_speech_ms (300), session_max_utterance_s (45),

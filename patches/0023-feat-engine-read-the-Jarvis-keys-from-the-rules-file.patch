@@ -1,0 +1,646 @@
+From 0c8605903aab3d37b210916204b0e4bb9f97c98b Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 23:45:53 +0530
+Subject: [PATCH 23/31] feat(engine): read the Jarvis keys from the rules file
+
+Config::from_json reads the jarvis_* keys: lists and tables replace their defaults, nested number objects keep missing names, and unknown top-level keys stay ignored. A wrong type, an unknown command or key name, a number out of range, or one phrase listed for two different commands or keys is an error, so the whole file falls back to the defaults. Empty and punctuation-only phrases are ignored. Document the keys in RULES-FILE.md, add the Jarvis defaults to its complete example, and keep the doc-sync test in step.
+---
+ voice/docs/RULES-FILE.md           | 103 +++++++++++-
+ voice/rules-engine/src/jarvis.rs   | 156 +++++++++++++++++-
+ voice/rules-engine/src/lib.rs      |   4 +-
+ voice/rules-engine/tests/jarvis.rs | 255 ++++++++++++++++++++++++++++-
+ voice/rules-engine/tests/rules.rs  |  10 +-
+ 5 files changed, 521 insertions(+), 7 deletions(-)
+
+diff --git a/voice/docs/RULES-FILE.md b/voice/docs/RULES-FILE.md
+index d07c9350..a8f3ef39 100644
+--- a/voice/docs/RULES-FILE.md
++++ b/voice/docs/RULES-FILE.md
+@@ -13,7 +13,7 @@ defaults apply.
+ 
+ Handy checks the file's modification time and size before each utterance and reads it again only when they
+ change, so edits apply to the next thing you say, with no restart. The file is only used while voice rules
+-(`voice_rules_enabled`) or session mode are on.
++(`voice_rules_enabled`), session mode or Jarvis commands are on.
+ 
+ ## Complete example (these are the defaults)
+ 
+@@ -43,7 +43,38 @@ like having no file at all.
+   "send_final_aliases": ["send", "sent"],
+   "send_exact_aliases": ["send", "sent", "sending"],
+   "stop_phrases": ["stop listening"],
+-  "replacements": []
++  "replacements": [],
++  "jarvis_wake_phrases": ["jarvis", "hey jarvis", "hi jarvis", "okay jarvis", "ok jarvis", "yo jarvis",
++                          "what's up jarvis", "whats up jarvis"],
++  "jarvis_name_aliases": [],
++  "jarvis_polite_words": ["please"],
++  "jarvis_arm_seconds": 4,
++  "jarvis_unmatched": "swallow",
++  "jarvis_swallow_max_words": 4,
++  "jarvis_commands": {
++    "scroll_down": ["scroll down"],
++    "scroll_down_little": ["scroll down a little", "scroll down a bit"],
++    "scroll_down_lot": ["scroll down a lot"],
++    "scroll_up": ["scroll up"],
++    "scroll_up_little": ["scroll up a little", "scroll up a bit"],
++    "scroll_up_lot": ["scroll up a lot"],
++    "new_tab": ["new tab", "open a new tab", "open new tab"],
++    "close_tab": ["close tab", "close this tab", "close the tab"],
++    "switch_window": ["switch window", "switch windows", "other window"],
++    "stop": ["stop", "cancel"]
++  },
++  "jarvis_press_words": ["press", "hit"],
++  "jarvis_keys": {
++    "enter": ["enter", "return"], "escape": ["escape", "esc"], "tab": ["tab"], "space": ["space"],
++    "backspace": ["backspace"], "delete": ["delete"], "up": ["up", "up arrow", "arrow up"],
++    "down": ["down", "down arrow", "arrow down"], "left": ["left", "left arrow", "arrow left"],
++    "right": ["right", "right arrow", "arrow right"], "home": ["home"], "end": ["end"],
++    "page_up": ["page up"], "page_down": ["page down"]
++  },
++  "jarvis_scroll_notches": {"little": 2, "normal": 5, "lot": 15},
++  "jarvis_rate_limit": {"per_minute": 30, "same_action_per_10s": 6, "scroll_per_10s": 10},
++  "jarvis_confirm_timeout_ms": 5000,
++  "jarvis_confirm_words": ["yes", "confirm", "do it"]
+ }
+ ```
+ 
+@@ -91,6 +122,70 @@ a pause, then pastes nothing and presses Enter. Add only words you rarely say on
+ The second entry shows that replacements run before the commands: "Thanks. Stop listing." then ends the
+ session. A replacement changes only what is pasted; Handy's history keeps the raw transcript.
+ 
++## Jarvis voice commands
++
++An utterance that starts with a wake phrase and is followed by one known command controls the computer instead
++of being pasted: "Jarvis, scroll down", "Hey Jarvis, new tab", "Jarvis press enter please". The `jarvis_*` keys
++set the words. They change nothing unless Handy's own Jarvis setting (`jarvis_enabled`, off by default) is on:
++the file can change the phrases, but it can never turn commands on.
++
++How an utterance is read:
++
++- Case and punctuation do not matter, and a curly apostrophe counts as a straight one: "Hey, Jarvis. Scroll
++  down!" is `hey jarvis scroll down`. Words must match exactly; there is no fuzzy matching.
++- A command is the **whole** utterance. "I told Jarvis about the trip" and "Sounds good. Jarvis new tab." are
++  pasted as text.
++- One trailing `jarvis_polite_words` entry is dropped ("Jarvis, new tab, please").
++- A wake phrase alone ("Jarvis.") pastes nothing and arms the next utterance for `jarvis_arm_seconds`: that one
++  is then a command without the wake phrase ("Jarvis." ... "Scroll down.").
++- A wake phrase followed by words that match no command: with `"jarvis_unmatched": "swallow"`, up to
++  `jarvis_swallow_max_words` words paste nothing (with an error beep), and longer ones are pasted as normal
++  text ("Jarvis is my favourite character in films"). With `"paste"`, they are always pasted.
++- In a hands-free session, a trailing "stop listening" still ends the session: "Jarvis scroll down. Stop
++  listening." scrolls, then stops. "Jarvis, stop listening" ends the session; it pastes nothing and does not
++  arm.
++- "Jarvis stop" or "Jarvis cancel" releases any held keys and cancels a pending confirmation. It does not end
++  the session.
++
++<!-- prettier-ignore -->
++| Key | Type | Meaning |
++| --- | --- | --- |
++| `jarvis_wake_phrases` | list of strings | Phrases that start a command. In them, the word `jarvis` also matches every `jarvis_name_aliases` entry. The longest one that fits wins. |
++| `jarvis_name_aliases` | list of strings | Other spellings of "jarvis" your recognizer produces, such as "jervis". Empty by default; add one only if it is not a word or name you dictate. |
++| `jarvis_polite_words` | list of strings | Words dropped once from the end of a command. |
++| `jarvis_arm_seconds` | whole number, 0 to 60 | How long a wake phrase alone arms the next utterance. |
++| `jarvis_unmatched` | `"swallow"` or `"paste"` | What happens to a wake phrase followed by words that match no command (above). |
++| `jarvis_swallow_max_words` | whole number, 0 to 20 | The most unmatched words that are swallowed; longer remainders are pasted as text. |
++| `jarvis_commands` | object of phrase lists | The command table. The names are fixed: `scroll_down`, `scroll_down_little`, `scroll_down_lot`, `scroll_up`, `scroll_up_little`, `scroll_up_lot`, `new_tab`, `close_tab`, `switch_window`, `stop`. The object replaces the whole table: a command you leave out is turned off. |
++| `jarvis_press_words` | list of strings | Words that start "press &lt;key&gt;". |
++| `jarvis_keys` | object of phrase lists | Spoken key names. The names are fixed: `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `page_up`, `page_down`. Like `jarvis_commands`, it replaces the whole table. |
++| `jarvis_scroll_notches` | object of whole numbers, 1 to 100 | Mouse-wheel notches for `little`, `normal` and `lot`. A name you leave out keeps its default. |
++| `jarvis_rate_limit` | object of whole numbers, 1 to 1000 | At most `per_minute` commands a minute, `same_action_per_10s` of the same command in 10 seconds, and `scroll_per_10s` scrolls (all six scroll commands together) in 10 seconds. A name you leave out keeps its default. |
++| `jarvis_confirm_timeout_ms`, `jarvis_confirm_words` | whole number, 0 to 60000; list of strings | For confirmed actions, planned for a later version; not used yet. |
++
++### Jarvis examples
++
++Add a spelling of "jarvis" that your recognizer produces, and an extra phrase for a new tab. Because
++`jarvis_commands` replaces the whole table, this file turns off every command except new tab and stop:
++
++```json
++{
++  "jarvis_name_aliases": ["jervis"],
++  "jarvis_commands": {
++    "new_tab": ["new tab", "fresh tab"],
++    "stop": ["stop", "cancel"]
++  }
++}
++```
++
++Turn off the swallowing, so that anything that is not a command is pasted:
++
++```json
++{
++  "jarvis_unmatched": "paste"
++}
++```
++
+ ## Tuning checklist
+ 
+ 1. Run `python voice\scripts\history_peek.py --last 300` from the root of this repository. It reads a
+@@ -114,7 +209,9 @@ session. A replacement changes only what is pasted; Handy's history keeps the ra
+ 
+ If the file is not valid JSON, or a key has the wrong type (for example `"send_relaxed": "yes"`), Handy logs
+ one warning with the error (and its line and column, never the file's contents) and uses the defaults until
+-the file changes.
++the file changes. The same happens for a Jarvis command or key name that does not exist, a number out of range,
++or one phrase listed for two different commands (or two different keys). Empty phrases, or phrases that are
++only punctuation, are ignored.
+ 
+ ## Restoring the defaults
+ 
+diff --git a/voice/rules-engine/src/jarvis.rs b/voice/rules-engine/src/jarvis.rs
+index d3bf0efe..ed811171 100644
+--- a/voice/rules-engine/src/jarvis.rs
++++ b/voice/rules-engine/src/jarvis.rs
+@@ -28,7 +28,8 @@
+ //!    when it has 1 to `jarvis_swallow_max_words` words, and not a command
+ //!    (normal dictation) when it has more.
+ 
+-use crate::{is_word_char, split_control, strings, Config, Control};
++use crate::{is_word_char, split_control, string_list, strings, Config, Control};
++use serde_json::{Map, Value};
+ 
+ /// What a recognized command does.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -309,6 +310,159 @@ pub(crate) fn default_keys() -> Vec<(KeyId, Vec<String>)> {
+     ]
+ }
+ 
++/// Reads the Jarvis keys of a rules file into `cfg`. Every key is optional;
++/// a list or table replaces its default. A wrong type, an unknown command or
++/// key name, a number out of range, or one phrase listed for two different
++/// commands (or keys) is an error. Empty and punctuation-only phrases are
++/// ignored. Messages never quote the file's values.
++pub(crate) fn read_rules_file(obj: &Map<String, Value>, cfg: &mut Config) -> Result<(), String> {
++    for (key, field) in [
++        ("jarvis_wake_phrases", &mut cfg.jarvis_wake_phrases),
++        ("jarvis_name_aliases", &mut cfg.jarvis_name_aliases),
++        ("jarvis_polite_words", &mut cfg.jarvis_polite_words),
++        ("jarvis_press_words", &mut cfg.jarvis_press_words),
++        ("jarvis_confirm_words", &mut cfg.jarvis_confirm_words),
++    ] {
++        if let Some(v) = obj.get(key) {
++            *field = string_list(key, v)?;
++        }
++    }
++    for (key, field, max) in [
++        ("jarvis_arm_seconds", &mut cfg.jarvis_arm_seconds, 60),
++        (
++            "jarvis_swallow_max_words",
++            &mut cfg.jarvis_swallow_max_words,
++            20,
++        ),
++        (
++            "jarvis_confirm_timeout_ms",
++            &mut cfg.jarvis_confirm_timeout_ms,
++            60_000,
++        ),
++    ] {
++        if let Some(v) = obj.get(key) {
++            *field = whole_number(key, v, 0, max)?;
++        }
++    }
++    if let Some(v) = obj.get("jarvis_unmatched") {
++        cfg.jarvis_unmatched = match v.as_str() {
++            Some("swallow") => UnmatchedPolicy::Swallow,
++            Some("paste") => UnmatchedPolicy::Paste,
++            _ => return Err("jarvis_unmatched must be \"swallow\" or \"paste\"".to_string()),
++        };
++    }
++    if let Some(v) = obj.get("jarvis_commands") {
++        cfg.jarvis_commands = phrase_table(
++            "jarvis_commands",
++            v,
++            CommandId::from_id,
++            &CommandId::ALL.map(CommandId::id),
++        )?;
++    }
++    if let Some(v) = obj.get("jarvis_keys") {
++        cfg.jarvis_keys =
++            phrase_table("jarvis_keys", v, KeyId::from_id, &KeyId::ALL.map(KeyId::id))?;
++    }
++    if let Some(v) = obj.get("jarvis_scroll_notches") {
++        let n = &mut cfg.jarvis_scroll_notches;
++        read_numbers(
++            "jarvis_scroll_notches",
++            v,
++            [
++                ("little", &mut n.little),
++                ("normal", &mut n.normal),
++                ("lot", &mut n.lot),
++            ],
++            100,
++        )?;
++    }
++    if let Some(v) = obj.get("jarvis_rate_limit") {
++        let r = &mut cfg.jarvis_rate_limit;
++        read_numbers(
++            "jarvis_rate_limit",
++            v,
++            [
++                ("per_minute", &mut r.per_minute),
++                ("same_action_per_10s", &mut r.same_action_per_10s),
++                ("scroll_per_10s", &mut r.scroll_per_10s),
++            ],
++            1000,
++        )?;
++    }
++    check_unique("jarvis_commands", &cfg.jarvis_commands)?;
++    check_unique("jarvis_keys", &cfg.jarvis_keys)
++}
++
++fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
++    v.as_u64()
++        .and_then(|n| u32::try_from(n).ok())
++        .filter(|n| (min..=max).contains(n))
++        .ok_or_else(|| format!("{key} must be a whole number from {min} to {max}"))
++}
++
++/// An object of named whole numbers from 1 to `max`; a missing name keeps its
++/// value and an unknown name is ignored, like the file's top-level keys.
++fn read_numbers<const N: usize>(
++    key: &str,
++    v: &Value,
++    fields: [(&str, &mut u32); N],
++    max: u32,
++) -> Result<(), String> {
++    let obj = v
++        .as_object()
++        .ok_or_else(|| format!("{key} must be an object of whole numbers"))?;
++    for (name, field) in fields {
++        if let Some(n) = obj.get(name) {
++            *field = whole_number(&format!("{key}.{name}"), n, 1, max)?;
++        }
++    }
++    Ok(())
++}
++
++/// An object that maps each name (`from_id`) to a list of phrases, sorted in
++/// the names' order so a file's key order does not matter.
++fn phrase_table<T: Copy + Ord>(
++    key: &str,
++    v: &Value,
++    from_id: fn(&str) -> Option<T>,
++    names: &[&str],
++) -> Result<Vec<(T, Vec<String>)>, String> {
++    let obj = v
++        .as_object()
++        .ok_or_else(|| format!("{key} must be an object of phrase lists"))?;
++    let mut table = Vec::new();
++    for (name, phrases) in obj {
++        let id = from_id(name)
++            .ok_or_else(|| format!("{key} has an unknown name; allowed: {}", names.join(", ")))?;
++        table.push((id, string_list(&format!("{key}.{name}"), phrases)?));
++    }
++    table.sort_by_key(|(id, _)| *id);
++    Ok(table)
++}
++
++/// Fails when one phrase (after normalizing) belongs to two different names.
++fn check_unique<T: Copy + Eq>(key: &str, table: &[(T, Vec<String>)]) -> Result<(), String> {
++    let mut seen: Vec<(Vec<String>, T)> = Vec::new();
++    for (id, phrases) in table {
++        for phrase in phrases {
++            let w = words(phrase);
++            if w.is_empty() {
++                continue;
++            }
++            match seen.iter().find(|(s, _)| *s == w) {
++                Some((_, other)) if other != id => {
++                    return Err(format!(
++                        "{key} lists the same phrase under two different names"
++                    ));
++                }
++                Some(_) => {}
++                None => seen.push((w, *id)),
++            }
++        }
++    }
++    Ok(())
++}
++
+ /// Recognizes a Jarvis command. `armed`: this utterance follows a wake phrase
+ /// alone (`WakeOnly`) closely enough that it is a command even without a wake
+ /// phrase; the caller keeps that state and its time limit. Does not look at
+diff --git a/voice/rules-engine/src/lib.rs b/voice/rules-engine/src/lib.rs
+index b2e7fe1e..e66ae686 100644
+--- a/voice/rules-engine/src/lib.rs
++++ b/voice/rules-engine/src/lib.rs
+@@ -212,7 +212,8 @@ impl Config {
+     /// Reads a rules file: a flat JSON object with any of the keys
+     /// `send_exact_aliases`, `send_final_aliases`, `send_phrases`,
+     /// `send_blocked_prev`, `stop_phrases` (lists of strings), `send_relaxed`
+-    /// (bool) and `replacements` (a list of `{"from": ..., "to": ...}`).
++    /// (bool), `replacements` (a list of `{"from": ..., "to": ...}`) and the
++    /// `jarvis_*` keys (see `docs/RULES-FILE.md`).
+     /// Missing keys keep their defaults and unknown keys are ignored. Invalid
+     /// JSON or a key of the wrong type is an error; the message names the
+     /// problem (and a line and column), never the file's values.
+@@ -242,6 +243,7 @@ impl Config {
+         if let Some(v) = obj.get("replacements") {
+             cfg.replacements = replacement_list(v)?;
+         }
++        jarvis::read_rules_file(obj, &mut cfg)?;
+         Ok(cfg)
+     }
+ }
+diff --git a/voice/rules-engine/tests/jarvis.rs b/voice/rules-engine/tests/jarvis.rs
+index 3bbb62f4..7c0bd3aa 100644
+--- a/voice/rules-engine/tests/jarvis.rs
++++ b/voice/rules-engine/tests/jarvis.rs
+@@ -1,7 +1,9 @@
+ // Jarvis voice commands: design note voice/docs/design/jarvis-commands.md,
+ // section 7.1. The Jarvis keys are at their defaults unless a test says so.
+ use voice_rules::CommandParse::{self, Command, NotCommand, Unmatched, WakeOnly};
+-use voice_rules::{parse_command, process, Action, Config, Control, KeyId, UnmatchedPolicy};
++use voice_rules::{
++    parse_command, process, Action, CommandId, Config, Control, KeyId, UnmatchedPolicy,
++};
+ 
+ const fn scroll(notches: i32) -> CommandParse {
+     Command(Action::Scroll { notches })
+@@ -387,3 +389,254 @@ fn ids_round_trip() {
+     assert_eq!(KeyId::from_id("f4"), None);
+     assert_eq!(voice_rules::CommandId::from_id("close_window"), None);
+ }
++
++// ---- the Jarvis keys in a rules file (Config::from_json)
++
++fn json(s: &str) -> Config {
++    Config::from_json(s).unwrap_or_else(|e| panic!("{s}: {e}"))
++}
++
++fn json_err(s: &str) -> String {
++    match Config::from_json(s) {
++        Ok(_) => panic!("expected an error: {s}"),
++        Err(e) => e,
++    }
++}
++
++#[test]
++fn old_rules_file_gets_the_jarvis_defaults() {
++    assert_eq!(json("{}"), Config::default());
++    let c = json(r#"{"send_phrases": ["send"], "stop_phrases": ["stop listening"]}"#);
++    assert_eq!(c.jarvis_commands, Config::default().jarvis_commands);
++    assert_eq!(
++        parse_command("Jarvis new tab", &c, false).parse,
++        Command(Action::NewTab)
++    );
++}
++
++#[test]
++fn jarvis_enabled_is_not_a_rules_file_key() {
++    // Unknown keys are ignored: the file can never turn commands on.
++    assert_eq!(json(r#"{"jarvis_enabled": true}"#), Config::default());
++}
++
++#[test]
++fn file_reads_every_key() {
++    let c = json(
++        r#"{
++        "jarvis_wake_phrases": ["computer"],
++        "jarvis_name_aliases": ["jervis"],
++        "jarvis_polite_words": ["thanks"],
++        "jarvis_arm_seconds": 6,
++        "jarvis_unmatched": "paste",
++        "jarvis_swallow_max_words": 2,
++        "jarvis_commands": {"stop": ["halt"], "new_tab": ["new tab", "fresh tab"]},
++        "jarvis_press_words": ["tap"],
++        "jarvis_keys": {"enter": ["go"]},
++        "jarvis_scroll_notches": {"lot": 20},
++        "jarvis_rate_limit": {"scroll_per_10s": 12, "something_else": 1},
++        "jarvis_confirm_timeout_ms": 3000,
++        "jarvis_confirm_words": ["sure"]
++    }"#,
++    );
++    assert_eq!(c.jarvis_wake_phrases, ["computer"]);
++    assert_eq!(c.jarvis_name_aliases, ["jervis"]);
++    assert_eq!(c.jarvis_polite_words, ["thanks"]);
++    assert_eq!(c.jarvis_arm_seconds, 6);
++    assert_eq!(c.jarvis_unmatched, UnmatchedPolicy::Paste);
++    assert_eq!(c.jarvis_swallow_max_words, 2);
++    // Sorted by command, whatever the file's order; the table is replaced.
++    assert_eq!(
++        c.jarvis_commands,
++        vec![
++            (
++                CommandId::NewTab,
++                vec!["new tab".to_string(), "fresh tab".to_string()]
++            ),
++            (CommandId::Stop, vec!["halt".to_string()]),
++        ]
++    );
++    assert_eq!(c.jarvis_press_words, ["tap"]);
++    assert_eq!(c.jarvis_keys, vec![(KeyId::Enter, vec!["go".to_string()])]);
++    let n = c.jarvis_scroll_notches;
++    assert_eq!((n.little, n.normal, n.lot), (2, 5, 20));
++    let r = c.jarvis_rate_limit;
++    assert_eq!(
++        (r.per_minute, r.same_action_per_10s, r.scroll_per_10s),
++        (30, 6, 12)
++    );
++    assert_eq!(c.jarvis_confirm_timeout_ms, 3000);
++    assert_eq!(c.jarvis_confirm_words, ["sure"]);
++    check(
++        &c,
++        false,
++        &[
++            ("Computer, fresh tab, thanks.", Command(Action::NewTab)),
++            ("Computer halt", Command(Action::Stop)),
++            ("Computer tap go", press(KeyId::Enter)),
++            ("Computer press enter", NotCommand),
++            ("Computer scroll down", NotCommand),
++            ("Computer", WakeOnly),
++            ("Jarvis new tab", NotCommand),
++        ],
++    );
++}
++
++#[test]
++fn file_phrases_added_and_removed() {
++    let c = json(r#"{"jarvis_commands": {"new_tab": ["new tab", "fresh tab"]}}"#);
++    check(
++        &c,
++        false,
++        &[
++            ("Jarvis fresh tab", Command(Action::NewTab)),
++            ("Jarvis new tab", Command(Action::NewTab)),
++            ("Jarvis scroll down", Unmatched),
++            ("Jarvis stop", Unmatched),
++        ],
++    );
++    let c = json(r#"{"jarvis_name_aliases": ["travis"]}"#);
++    check(
++        &c,
++        false,
++        &[("Hey Travis new tab", Command(Action::NewTab))],
++    );
++}
++
++#[test]
++fn file_errors() {
++    for (s, want) in [
++        (
++            r#"{"jarvis_wake_phrases": "jarvis"}"#,
++            "jarvis_wake_phrases must be a list of strings",
++        ),
++        (
++            r#"{"jarvis_polite_words": [1]}"#,
++            "jarvis_polite_words must be a list of strings",
++        ),
++        (
++            r#"{"jarvis_commands": ["new tab"]}"#,
++            "jarvis_commands must be an object",
++        ),
++        (
++            r#"{"jarvis_commands": {"close_window": ["close window"]}}"#,
++            "jarvis_commands has an unknown name",
++        ),
++        (
++            r#"{"jarvis_commands": {"new_tab": "new tab"}}"#,
++            "jarvis_commands.new_tab must be a list of strings",
++        ),
++        (
++            r#"{"jarvis_keys": {"f4": ["f four"]}}"#,
++            "jarvis_keys has an unknown name",
++        ),
++        (
++            r#"{"jarvis_keys": {"enter": [true]}}"#,
++            "jarvis_keys.enter must be a list of strings",
++        ),
++        (
++            r#"{"jarvis_unmatched": "drop"}"#,
++            "jarvis_unmatched must be",
++        ),
++        (r#"{"jarvis_unmatched": true}"#, "jarvis_unmatched must be"),
++        (
++            r#"{"jarvis_arm_seconds": "4"}"#,
++            "jarvis_arm_seconds must be a whole number from 0 to 60",
++        ),
++        (
++            r#"{"jarvis_arm_seconds": 2.5}"#,
++            "jarvis_arm_seconds must be a whole number",
++        ),
++        (
++            r#"{"jarvis_arm_seconds": 61}"#,
++            "jarvis_arm_seconds must be a whole number",
++        ),
++        (
++            r#"{"jarvis_swallow_max_words": -1}"#,
++            "jarvis_swallow_max_words must be a whole number",
++        ),
++        (
++            r#"{"jarvis_confirm_timeout_ms": 60001}"#,
++            "jarvis_confirm_timeout_ms must be",
++        ),
++        (
++            r#"{"jarvis_scroll_notches": 5}"#,
++            "jarvis_scroll_notches must be an object",
++        ),
++        (
++            r#"{"jarvis_scroll_notches": {"lot": 0}}"#,
++            "jarvis_scroll_notches.lot must be a whole number from 1 to 100",
++        ),
++        (
++            r#"{"jarvis_scroll_notches": {"lot": 101}}"#,
++            "jarvis_scroll_notches.lot must be",
++        ),
++        (
++            r#"{"jarvis_rate_limit": {"per_minute": "30"}}"#,
++            "jarvis_rate_limit.per_minute must be",
++        ),
++    ] {
++        let e = json_err(s);
++        assert!(e.contains(want), "{s}: {e}");
++    }
++    // The message names the problem, never the file's values.
++    let e = json_err(r#"{"jarvis_commands": {"secret_name": ["secret phrase"]}}"#);
++    assert!(!e.contains("secret"), "{e}");
++}
++
++// Decide-and-document (c): one phrase for two different commands (or keys) is
++// an error, so the whole file falls back to the defaults. Repeating a phrase
++// within one command is harmless.
++#[test]
++fn file_duplicate_phrases() {
++    for s in [
++        r#"{"jarvis_commands": {"new_tab": ["new tab"], "close_tab": ["new tab"]}}"#,
++        r#"{"jarvis_commands": {"new_tab": ["New Tab!"], "close_tab": ["new tab"]}}"#,
++        r#"{"jarvis_commands": {"stop": ["stop", "halt"], "close_tab": ["halt."]}}"#,
++        r#"{"jarvis_keys": {"enter": ["go"], "space": ["go"]}}"#,
++    ] {
++        let e = json_err(s);
++        assert!(
++            e.contains("same phrase under two different names"),
++            "{s}: {e}"
++        );
++        assert!(
++            !e.contains("tab") && !e.contains("halt") && !e.contains("go\""),
++            "{e}"
++        );
++    }
++    let c = json(r#"{"jarvis_commands": {"new_tab": ["new tab", "New tab."]}}"#);
++    check(&c, false, &[("Jarvis new tab", Command(Action::NewTab))]);
++    // The defaults have no duplicates.
++    assert!(Config::from_json("{}").is_ok());
++}
++
++// Decide-and-document (d): empty and punctuation-only phrases are ignored,
++// with no error, and never match.
++#[test]
++fn file_empty_phrases_are_ignored() {
++    let c = json(
++        r#"{
++        "jarvis_wake_phrases": ["", "...", "jarvis"],
++        "jarvis_name_aliases": ["", "?"],
++        "jarvis_polite_words": ["", "please"],
++        "jarvis_press_words": ["", "press"],
++        "jarvis_commands": {"new_tab": ["", "!!", "new tab"], "close_tab": ["", "--"]},
++        "jarvis_keys": {"enter": ["", "enter"], "space": [""]}
++    }"#,
++    );
++    check(
++        &c,
++        false,
++        &[
++            ("Jarvis new tab", Command(Action::NewTab)),
++            ("Jarvis press enter", press(KeyId::Enter)),
++            ("Jarvis press", Unmatched),
++            ("Jarvis", WakeOnly),
++            ("new tab", NotCommand),
++            ("", NotCommand),
++            ("...", NotCommand),
++        ],
++    );
++    check(&c, true, &[("", NotCommand), ("press", Unmatched)]);
++}
+diff --git a/voice/rules-engine/tests/rules.rs b/voice/rules-engine/tests/rules.rs
+index 45a0aee3..133ab893 100644
+--- a/voice/rules-engine/tests/rules.rs
++++ b/voice/rules-engine/tests/rules.rs
+@@ -445,14 +445,22 @@ fn doc_json_blocks() -> Vec<&'static str> {
+ }
+ #[test] fn rules_file_doc_example_is_the_defaults() {
+     let blocks = doc_json_blocks();
+-    assert_eq!(blocks.len(), 3);
++    assert_eq!(blocks.len(), 5);
+     assert_eq!(json(blocks[0]), Config::default());
++    assert!(blocks[0].contains("\"jarvis_commands\"") && blocks[0].contains("\"jarvis_rate_limit\""));
+     // The "mishearing a lone send" example adds seven and 7 back.
+     assert!(process("Seven.", &json(blocks[1])).submit);
+     let c = json(blocks[2]);
+     assert_eq!(c.replacements, vec![repl("gautam", "Gautham"), repl("stop listing", "stop listening")]);
+     let c = Config { enable_control: true, ..c };
+     assert_eq!(process("Thanks. Stop listing.", &c).control, Some(voice_rules::Control::StopListening));
++    // The Jarvis examples: an alias and a smaller command table; then pasting unmatched words.
++    use voice_rules::{parse_command, Action, CommandParse};
++    let c = json(blocks[3]);
++    assert_eq!(parse_command("Hey Jervis, fresh tab.", &c, false).parse, CommandParse::Command(Action::NewTab));
++    assert_eq!(parse_command("Jarvis cancel", &c, false).parse, CommandParse::Command(Action::Stop));
++    assert_eq!(parse_command("Jarvis scroll down", &c, false).parse, CommandParse::Unmatched);
++    assert_eq!(parse_command("Jarvis press entre", &json(blocks[4]), false).parse, CommandParse::NotCommand);
+ }
+ 
+ // ---- diagnostics: why a "send"-like ending did not send (reason codes only)
+-- 
+2.48.1.windows.1
+

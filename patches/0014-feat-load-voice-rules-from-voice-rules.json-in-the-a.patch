@@ -1,7 +1,7 @@
 From bc24c8a23b20abb0ba42b125d7bdd2e86161f7d8 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 18:33:27 +0530
-Subject: [PATCH 14/19] feat: load voice rules from voice-rules.json in the app
+Subject: [PATCH 14/31] feat: load voice rules from voice-rules.json in the app
  data dir
 
 Voice rules and the session's stop-phrase check use the rules file when it
