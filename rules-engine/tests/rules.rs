@@ -498,3 +498,51 @@ fn miss(cfg: &Config, input: &str) -> Option<&'static str> { process(input, cfg)
     assert_eq!(SendMiss::NoBreak.code(), "no_break");
     assert_eq!(SendMiss::NotAlone.code(), "not_alone");
 }
+
+// ---- task 09: larger default send_blocked_prev (false sends from the task 08 report)
+fn both_apostrophes(s: &str) -> [String; 2] { [s.to_string(), s.replace('\'', "\u{2019}")] }
+
+#[test] fn send_blocked_prev_hardened_defaults() {
+    for input in ["We can't send", "Okay I'll send it", "I'd send it", "Click send", "Hit send", "Press send",
+        "Tap send", "The button says send", "I probably send it", "It's already send", "I never send it"] {
+        for s in both_apostrophes(input) {
+            check(&Config::default(), &[same(&s)]);
+        }
+    }
+}
+#[test] fn send_blocked_prev_more_cases() {
+    for input in ["We won't send", "They shouldn't send it", "I'm gonna send", "We wanna send it", "Lemme send",
+        "You've gotta send", "I'll actually send it", "Maybe send", "It usually send", "We finally send that",
+        "Clicked send", "Tapping send", "Pressing send message", "The label send", "It's called send",
+        "Type the \"word\" send", "Isn't send", "Ain't send", "Let's send it"] {
+        for s in both_apostrophes(input) {
+            check(&Config::default(), &[same(&s)]);
+        }
+    }
+}
+#[test] fn send_relaxed_still_fires_after_ordinary_words() {
+    check(&Config::default(), &[
+        ("Sounds good send", "Sounds good", true),
+        ("Looks great send it", "Looks great", true),
+        ("All done send", "All done", true),
+        ("Thanks, send it.", "Thanks", true),
+        ("Okay send it", "Okay", true),
+        ("Okay, I'll be there send", "Okay, I'll be there", true),
+    ]);
+    // The strict rule never needs the blocklist.
+    check(&Config::default(), &[("I'll do it. Send.", "I'll do it.", true), ("Click it. Send it.", "Click it.", true)]);
+}
+#[test] fn send_blocked_prev_keeps_the_original_list_without_duplicates() {
+    let list = Config::default().send_blocked_prev;
+    let original = ["to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please",
+        "not", "dont", "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's", "gonna",
+        "going", "want", "need", "have", "had", "has", "did", "do", "does", "i", "you", "we", "they", "he", "she",
+        "it", "me", "us", "them", "who", "the", "a", "an", "my", "your", "this", "that", "and", "then", "also",
+        "or", "but", "if", "so"];
+    assert_eq!(&list[..original.len()], &original[..]);
+    let mut sorted = list.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), list.len(), "duplicate entries");
+    assert!(list.iter().all(|w| *w == w.to_lowercase() && !w.contains('\u{2019}')));
+}

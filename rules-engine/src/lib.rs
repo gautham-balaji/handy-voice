@@ -218,13 +218,29 @@ fn replacement_list(v: &serde_json::Value) -> Result<Vec<Replacement>, String> {
 }
 
 /// Default `Config::send_blocked_prev`: words after which a trailing "send"
-/// is usually normal speech ("I need to send", "Did you send it").
+/// is usually normal speech ("I need to send", "Did you send it"). A quoted
+/// "word" matches `word`: punctuation around the previous word is ignored.
+/// Kept compact by hand; rustfmt would put each entry on its own line.
+#[rustfmt::skip]
 pub const DEFAULT_BLOCKED_PREV: &[&str] = &[
     "to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please",
     "not", "dont", "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's",
     "gonna", "going", "want", "need", "have", "had", "has", "did", "do", "does", "i", "you", "we",
     "they", "he", "she", "it", "me", "us", "them", "who", "the", "a", "an", "my", "your", "this",
     "that", "and", "then", "also", "or", "but", "if", "so",
+    // Contractions.
+    "i'll", "we'll", "you'll", "they'll", "he'll", "she'll", "it'll", "i'd", "we'd", "you'd",
+    "they'd", "he'd", "she'd", "i've", "we've", "you've", "they've", "i'm", "we're", "you're",
+    "they're", "can't", "cant", "won't", "wont", "shouldn't", "shouldnt", "couldn't", "couldnt",
+    "wouldn't", "wouldnt", "doesn't", "doesnt", "haven't", "havent", "hasn't", "hadn't", "isn't",
+    "aren't", "wasn't", "weren't", "ain't", "gotta", "wanna", "lemme",
+    // Adverbs and fillers.
+    "really", "probably", "already", "still", "only", "actually", "maybe", "perhaps", "usually",
+    "often", "sometimes", "finally", "simply", "definitely", "certainly", "ever",
+    // A button or a reported word.
+    "click", "clicks", "clicked", "clicking", "hit", "hits", "hitting", "press", "presses",
+    "pressed", "pressing", "tap", "taps", "tapped", "tapping", "button", "says", "said", "say",
+    "called", "named", "word", "label",
 ];
 
 fn strings(items: &[&str]) -> Vec<String> {

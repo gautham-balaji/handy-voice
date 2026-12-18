@@ -25,11 +25,19 @@ like having no file at all.
   "send_phrases": ["send", "send it", "send message", "send that"],
   "send_relaxed": true,
   "send_blocked_prev": [
-    "to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please",
-    "not", "dont", "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's",
-    "gonna", "going", "want", "need", "have", "had", "has", "did", "do", "does", "i", "you", "we",
-    "they", "he", "she", "it", "me", "us", "them", "who", "the", "a", "an", "my", "your", "this",
-    "that", "and", "then", "also", "or", "but", "if", "so"
+    "to", "will", "would", "can", "could", "should", "shall", "must", "may", "might", "please", "not", "dont",
+    "don't", "didnt", "didn't", "never", "always", "just", "let", "lets", "let's", "gonna", "going", "want",
+    "need", "have", "had", "has", "did", "do", "does", "i", "you", "we", "they", "he", "she", "it", "me",
+    "us", "them", "who", "the", "a", "an", "my", "your", "this", "that", "and", "then", "also", "or", "but",
+    "if", "so", "i'll", "we'll", "you'll", "they'll", "he'll", "she'll", "it'll", "i'd", "we'd", "you'd",
+    "they'd", "he'd", "she'd", "i've", "we've", "you've", "they've", "i'm", "we're", "you're", "they're",
+    "can't", "cant", "won't", "wont", "shouldn't", "shouldnt", "couldn't", "couldnt", "wouldn't", "wouldnt",
+    "doesn't", "doesnt", "haven't", "havent", "hasn't", "hadn't", "isn't", "aren't", "wasn't", "weren't",
+    "ain't", "gotta", "wanna", "lemme", "really", "probably", "already", "still", "only", "actually", "maybe",
+    "perhaps", "usually", "often", "sometimes", "finally", "simply", "definitely", "certainly", "ever",
+    "click", "clicks", "clicked", "clicking", "hit", "hits", "hitting", "press", "presses", "pressed",
+    "pressing", "tap", "taps", "tapped", "tapping", "button", "says", "said", "say", "called", "named",
+    "word", "label"
   ],
   "send_final_aliases": ["send", "sent"],
   "send_exact_aliases": ["send", "sent", "sending", "sin", "sand", "cent", "seven", "7"],
@@ -46,7 +54,7 @@ All matching ignores case. "Send" means: remove the phrase, paste the rest, then
 | --- | --- | --- |
 | `send_phrases` | list of strings | Phrases that send when they **end** the utterance. Always after a sentence break ("Sounds good. Send."); multi-word phrases also after a comma ("Thanks, send it."). |
 | `send_relaxed` | true / false | Also accept a `send_phrases` entry at the end with **no** punctuation before it ("Sounds good send"), unless the word just before it is in `send_blocked_prev`. `false` restores the strict rule above. |
-| `send_blocked_prev` | list of strings | Lowercase words that, right before a send phrase, mean it is ordinary speech for the relaxed rule: "I need **to** send", "Did **you** send it", "**Please** send it". Punctuation around the word is ignored. |
+| `send_blocked_prev` | list of strings | Lowercase words that, right before a send phrase, mean it is ordinary speech for the relaxed rule: "I need **to** send", "Did **you** send it", "**Please** send it", "We **can't** send", "**Click** send". Punctuation around the word is ignored, and a curly apostrophe counts as a straight one. |
 | `send_final_aliases` | list of strings | Words that send as their own final sentence, like "send" does: "Sounds good. Sent." Not after a comma ("..., sent." stays text). |
 | `send_exact_aliases` | list of strings | Words that send only when they are the **whole** utterance (ignoring spaces and trailing punctuation): a lone "Seven." is a misheard "send". Never used inside longer speech, so "Let's meet at seven." stays as it is. |
 | `stop_phrases` | list of strings | Phrases that end a hands-free session, as the whole utterance or after a sentence break or comma ("Thanks. Stop listening."). Heard in session mode even when voice rules are off. |
