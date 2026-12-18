@@ -20,11 +20,13 @@ Jarvis sends **real keystrokes and mouse-wheel events** to your desktop.
 - Stop at the first surprise and write it down before going on.
 
 ## Beeps
-These are Windows system sounds. They play even with Handy's audio feedback off.
-- **Arm beep:** "Default Beep". You hear it after "Jarvis" alone.
-- **Error beep:** "Critical Stop". You hear it when a command is swallowed, blocked or rate-limited.
+Both play even with Handy's audio feedback off.
+- **Arm beep:** a short, high tone (880 Hz, 90 ms). You hear it after "Jarvis" alone. It does not depend on
+  your Windows sound scheme.
+- **Error beep:** the Windows "Critical Stop" sound. You hear it when a command is swallowed, blocked or
+  rate-limited. If your sound scheme is "No sounds", you will not hear it.
 
-If your sound scheme is "No sounds", you will not hear either beep.
+With Handy's "Mute while recording" on, a session mutes the system and both beeps are silent.
 
 ## 1. Enable
 1. Quit Handy: tray icon, right-click, Quit. The scripts refuse to run while handy.exe is running.
@@ -260,3 +262,11 @@ Jarvis is now off again. Turn session mode back on with `-Session -On` if you wa
    that start with a wake-like name (section D). Read it before you paste it, and remove anything private.
 3. For any failure, the console lines from `bun tauri dev` around it, especially lines containing `jarvis`,
    `shortcut_ignored` or `Session`. If no `jarvis` lines appear at all, say so (they are debug-level).
+
+## Results
+- **2026-12-19:** the owner ran Part 1 (single recording) and Part 2 (session mode). All cases behaved as
+  expected, except the arm beep: it was silent. It was then the Windows "Default Beep", which has no sound in
+  the owner's sound scheme; the error beep ("Critical Stop") was heard. The arm beep is now a tone that does not
+  depend on the sound scheme.
+- [ ] **Retest the arm beep** in the dev build with this fix: record "Jarvis" alone (rows 14 and 31) and check that
+  the tone is heard.

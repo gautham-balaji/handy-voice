@@ -61,18 +61,28 @@ heavy browser tabs before the first one. `bun run tauri build` makes an installe
 Quit any installed Handy (tray icon, right-click, Quit) before starting the dev build: both use the same app
 data folder and the same hotkey.
 
-## 4. Turn on voice rules and session mode
+## 4. Turn on voice rules, session mode and Jarvis commands
 
-Both are off by default, so the patched build behaves like stock Handy until you turn them on. Quit Handy
+All three are off by default, so the patched build behaves like stock Handy until you turn them on. Quit Handy
 first (the script refuses while it runs, because Handy rewrites its settings file), then, from
 `handy-upstream\`:
 
     powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -On            # formatting + spoken "send"
     powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Session -On   # hands-free session mode
+    powershell -ExecutionPolicy Bypass -File voice\scripts\voice-rules.ps1 -Jarvis -On    # "Jarvis" voice commands
 
-`-Off` turns either off again. The script edits `%APPDATA%\com.pais.handy\settings_store.json`, after making a
-timestamped backup next to it. Session mode only starts with the shortcut's Activation set to Toggle; the script
-warns if it is not. Test plans: `docs/TEST-PLAN.md` and `docs/SESSION-TEST-PLAN.md`.
+`-Off` turns any of them off again. The script edits `%APPDATA%\com.pais.handy\settings_store.json`, after
+making a timestamped backup next to it. Session mode only starts with the shortcut's Activation set to Toggle;
+the script warns if it is not.
+
+Jarvis commands ("Jarvis, scroll down", "Jarvis, new tab", "Jarvis, press enter") send **real keystrokes and
+mouse-wheel events**. Try them first only in a new Notepad window and a blank browser tab, as
+`docs/JARVIS-TEST-PLAN.md` describes; to abort, say "stop listening" or press the toggle hotkey. The command
+list and the beeps are in `handy-upstream\voice\README.md`. Status: Jarvis v1 is implemented and manually
+tested by the author on one Windows 11 laptop in single-recording and session mode; other Windows setups and
+macOS/Linux are untested.
+
+Test plans: `docs/TEST-PLAN.md`, `docs/SESSION-TEST-PLAN.md` and `docs/JARVIS-TEST-PLAN.md`.
 
 ## 5. The voice-rules file
 
