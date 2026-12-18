@@ -1,0 +1,27 @@
+From cdc8a6602097dbd34a58f641d8fc6d7ad981ae7f Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:50:50 +0530
+Subject: [PATCH 16/16] test: use a default alias in the send-miss log line
+ test
+
+"seven" is no longer a default exact send alias in the engine.
+---
+ src-tauri/src/voice_rules_file.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src-tauri/src/voice_rules_file.rs b/src-tauri/src/voice_rules_file.rs
+index bbac44a2..d6de0c1c 100644
+--- a/src-tauri/src/voice_rules_file.rs
++++ b/src-tauri/src/voice_rules_file.rs
+@@ -140,7 +140,7 @@ mod tests {
+             Some("send_candidate_rejected reason=prev_blocked".to_string())
+         );
+         assert_eq!(
+-            line("Meet my secret at seven."),
++            line("My secret keeps sending."),
+             Some("send_candidate_rejected reason=not_alone".to_string())
+         );
+         assert_eq!(line("Sounds good send"), None);
+-- 
+2.48.1.windows.1
+

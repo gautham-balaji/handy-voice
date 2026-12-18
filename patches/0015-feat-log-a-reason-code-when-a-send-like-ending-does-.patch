@@ -1,0 +1,100 @@
+From 5946efcb03e6853db27054845c71a1b233cf1e7b Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:37:43 +0530
+Subject: [PATCH 15/16] feat: log a reason code when a send-like ending does
+ not send
+
+One debug line, send_candidate_rejected reason=<code>, never transcript text.
+---
+ src-tauri/src/actions.rs          |  1 +
+ src-tauri/src/session.rs          |  1 +
+ src-tauri/src/voice_rules_file.rs | 35 ++++++++++++++++++++++++++++++-
+ 3 files changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index 0cf12e13..54141b27 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -113,6 +113,7 @@ fn apply_voice_rules(config: Option<&voice_rules::Config>, text: String) -> (Str
+         return (text, false);
+     }
+     let out = voice_rules::process(&text, config);
++    voice_rules_file::log_send_miss(&out);
+     // `changed` is false when no rule fired; `text` is then the input as given.
+     if out.changed {
+         // Lengths only: no transcript content in the log.
+diff --git a/src-tauri/src/session.rs b/src-tauri/src/session.rs
+index e0833198..62852bc5 100644
+--- a/src-tauri/src/session.rs
++++ b/src-tauri/src/session.rs
+@@ -196,6 +196,7 @@ pub(crate) fn apply_rules(
+         ..base.clone()
+     };
+     let out = voice_rules::process(&text, &config);
++    crate::voice_rules_file::log_send_miss(&out);
+     if out.changed {
+         // Lengths only: no transcript content in the log.
+         debug!(
+diff --git a/src-tauri/src/voice_rules_file.rs b/src-tauri/src/voice_rules_file.rs
+index ca9d5f3c..bbac44a2 100644
+--- a/src-tauri/src/voice_rules_file.rs
++++ b/src-tauri/src/voice_rules_file.rs
+@@ -7,7 +7,7 @@
+ //! warning (the error, never the file's contents) and uses the defaults until
+ //! the file changes.
+ 
+-use log::warn;
++use log::{debug, warn};
+ use std::io::ErrorKind;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+@@ -42,6 +42,20 @@ pub(crate) fn config(app: &AppHandle) -> Arc<Config> {
+     }
+ }
+ 
++/// The diagnostics line for an utterance whose "send"-like ending did not
++/// send: a reason code only, never transcript text.
++fn send_miss_line(out: &voice_rules::Output) -> Option<String> {
++    out.send_miss
++        .map(|miss| format!("send_candidate_rejected reason={}", miss.code()))
++}
++
++/// Logs `send_miss_line` at debug level, if there is one.
++pub(crate) fn log_send_miss(out: &voice_rules::Output) {
++    if let Some(line) = send_miss_line(out) {
++        debug!("{line}");
++    }
++}
++
+ fn stamp(path: &Path) -> Stamp {
+     let meta = std::fs::metadata(path).ok()?;
+     Some((meta.modified().ok()?, meta.len()))
+@@ -113,6 +127,25 @@ mod tests {
+             .unwrap();
+     }
+ 
++    #[test]
++    fn send_miss_line_has_a_reason_code_and_no_text() {
++        let line = |text: &str| send_miss_line(&voice_rules::process(text, &Config::default()));
++        assert_eq!(
++            line("I need to send my secret."),
++            None,
++            "the last word is not send-like"
++        );
++        assert_eq!(
++            line("Tell my secret to send."),
++            Some("send_candidate_rejected reason=prev_blocked".to_string())
++        );
++        assert_eq!(
++            line("Meet my secret at seven."),
++            Some("send_candidate_rejected reason=not_alone".to_string())
++        );
++        assert_eq!(line("Sounds good send"), None);
++    }
++
+     #[test]
+     fn missing_file_means_defaults_without_a_warning() {
+         let dir = tempfile::tempdir().unwrap();
+-- 
+2.48.1.windows.1
+

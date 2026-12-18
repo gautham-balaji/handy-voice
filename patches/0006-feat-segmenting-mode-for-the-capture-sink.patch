@@ -1,0 +1,310 @@
+From 5f5190fbb9d6e3f513939f983c5812a12a8eef3d Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:26:31 +0530
+Subject: [PATCH 06/16] feat: segmenting mode for the capture sink
+
+with_segments() runs the segmenter on every VAD decision and, on a cut,
+moves the collected samples out as a numbered Segment on a channel. The
+recorder and the detector keep running across cuts, so segments plus the
+final remainder are exactly the emitted audio. Blips are dropped. Without
+with_segments the sink behaves as before.
+---
+ src-tauri/src/audio_toolkit/audio/mod.rs      |   2 +-
+ src-tauri/src/audio_toolkit/audio/sink.rs     |  88 ++++++++++++-
+ .../src/audio_toolkit/audio/sink/tests.rs     | 119 +++++++++++++++++-
+ 3 files changed, 202 insertions(+), 7 deletions(-)
+
+diff --git a/src-tauri/src/audio_toolkit/audio/mod.rs b/src-tauri/src/audio_toolkit/audio/mod.rs
+index 3b3d114a..fb4384a3 100644
+--- a/src-tauri/src/audio_toolkit/audio/mod.rs
++++ b/src-tauri/src/audio_toolkit/audio/mod.rs
+@@ -8,7 +8,7 @@ mod visualizer;
+ pub use decode::decode_audio_file;
+ pub use device::{list_output_devices, output_device_name, OutputDeviceInfo};
+ pub use sink::{
+-    AudioFrameCallback, CaptureSink, CaptureVad, CapturedAudio, LevelCallback, VadPolicy,
++    AudioFrameCallback, CaptureSink, CaptureVad, CapturedAudio, LevelCallback, Segment, VadPolicy,
+ };
+ pub use utils::{read_wav_samples, save_wav_file, verify_wav_file};
+ pub use visualizer::AudioVisualiser;
+diff --git a/src-tauri/src/audio_toolkit/audio/sink.rs b/src-tauri/src/audio_toolkit/audio/sink.rs
+index 014de2a3..abc7be4e 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink.rs
+@@ -5,7 +5,8 @@ use handy_recorder::{AudioChunk, Sink};
+ use crate::audio_toolkit::{
+     audio::AudioVisualiser,
+     constants,
+-    vad::{VadFrame, VoiceActivityDetector},
++    segmenter::{Segmenter, SegmenterConfig, VadTiming},
++    vad::{frames_for_duration_ms, VadFrame, VoiceActivityDetector, VAD_ONSET_MS},
+ };
+ 
+ /// How 16 kHz mono frames should be filtered for one recording session.
+@@ -78,6 +79,22 @@ pub struct CapturedAudio {
+     pub vad: CaptureVad,
+ }
+ 
++/// handy-voice: one utterance cut from a session recording.
++#[derive(Debug, Clone, PartialEq)]
++pub struct Segment {
++    /// 0, 1, 2, ... in recording order; dropped blips take no number.
++    pub seq: u64,
++    /// 16 kHz mono samples that passed the VAD policy.
++    pub samples: Vec<f32>,
++}
++
++/// A session recording's cutter and where its segments go.
++struct Segmenting {
++    segmenter: Segmenter,
++    segments: mpsc::Sender<Segment>,
++    next_seq: u64,
++}
++
+ /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
+ /// the recorder's delivery thread, never the real-time audio thread, so it
+ /// can run VAD inline. Chunks are exactly one VAD frame long.
+@@ -92,6 +109,8 @@ pub struct CaptureSink {
+     ready: Option<mpsc::Sender<()>>,
+     samples: Vec<f32>,
+     heard_sound: bool,
++    /// Session mode only: cuts `samples` into utterances while recording.
++    segmenting: Option<Segmenting>,
+ }
+ 
+ /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
+@@ -128,9 +147,36 @@ impl CaptureSink {
+             ready: Some(ready),
+             samples: Vec::new(),
+             heard_sound: false,
++            segmenting: None,
+         }
+     }
+ 
++    /// handy-voice session mode: cut the recording into utterances as it
++    /// runs and send each on `segments`. The recorder keeps running across
++    /// cuts and the detector is not reset, so no audio is lost between
++    /// segments. `finish` returns only what follows the last cut.
++    pub fn with_segments(
++        mut self,
++        config: SegmenterConfig,
++        segments: mpsc::Sender<Segment>,
++    ) -> Self {
++        let frame_samples = self.vad.frame_samples();
++        let timing = VadTiming {
++            frame_samples,
++            onset_frames: frames_for_duration_ms(VAD_ONSET_MS, frame_samples),
++            hangover_frames: match self.policy {
++                VadPolicy::Disabled => 0,
++                policy => self.vad.hangover_for(policy),
++            },
++        };
++        self.segmenting = Some(Segmenting {
++            segmenter: Segmenter::new(config, timing),
++            segments,
++            next_seq: 0,
++        });
++        self
++    }
++
+     /// The detector, from a sink that never recorded (its start failed).
+     pub fn into_vad(self) -> CaptureVad {
+         self.vad
+@@ -167,6 +213,33 @@ impl CaptureSink {
+         samples.extend_from_slice(frame);
+         on_audio(frame);
+     }
++
++    /// Session mode: tell the segmenter what this frame was and, on a cut,
++    /// move the collected samples out as one segment (or drop a blip).
++    fn segment(&mut self, speech: bool, len: usize) {
++        let Some(seg) = self.segmenting.as_mut() else {
++            return;
++        };
++        let Some(cut) = seg.segmenter.push(speech, len) else {
++            return;
++        };
++        let samples = std::mem::take(&mut self.samples);
++        if !cut.keeps_audio() {
++            log::debug!("Session: dropped a {}-sample blip", samples.len());
++            return;
++        }
++        let seq = seg.next_seq;
++        seg.next_seq += 1;
++        log::debug!(
++            "Session: segment {} ({} samples, {:?})",
++            seq,
++            samples.len(),
++            cut
++        );
++        if seg.segments.send(Segment { seq, samples }).is_err() {
++            log::warn!("Session: segment {} has no receiver; dropped", seq);
++        }
++    }
+ }
+ 
+ impl Sink for CaptureSink {
+@@ -186,20 +259,25 @@ impl Sink for CaptureSink {
+ 
+         if self.policy == VadPolicy::Disabled {
+             Self::emit(&mut self.samples, &self.on_audio, real);
++            self.segment(true, real.len());
+             return;
+         }
+ 
+         // The detector needs whole frames, so the final chunk goes in with its
+         // zero padding; at most one frame of silence reaches the recording.
+-        match self
++        let (speech, len) = match self
+             .vad
+             .detector
+             .push_frame(chunk.samples)
+             .unwrap_or(VadFrame::Speech(chunk.samples))
+         {
+-            VadFrame::Speech(frame) => Self::emit(&mut self.samples, &self.on_audio, frame),
+-            VadFrame::Noise => {}
+-        }
++            VadFrame::Speech(frame) => {
++                Self::emit(&mut self.samples, &self.on_audio, frame);
++                (true, frame.len())
++            }
++            VadFrame::Noise => (false, chunk.samples.len()),
++        };
++        self.segment(speech, len);
+     }
+ }
+ 
+diff --git a/src-tauri/src/audio_toolkit/audio/sink/tests.rs b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+index b8f4a324..4b94b8ab 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink/tests.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+@@ -1,4 +1,5 @@
+-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy};
++use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, Segment, VadPolicy};
++use crate::audio_toolkit::segmenter::SegmenterConfig;
+ use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
+ use handy_recorder::{AudioChunk, Sink};
+ use std::sync::{mpsc, Arc, Mutex};
+@@ -176,3 +177,119 @@ fn finish_returns_the_detector_for_the_next_recording() {
+     assert_eq!(captured.vad.frame_samples(), FRAME);
+     assert_eq!(captured.vad.hangover_for(VadPolicy::Streaming), 20);
+ }
++
++// handy-voice session mode. The harness detector has a 10-frame (40-sample)
++// offline hangover but applies no smoothing itself; at 16 kHz, 5 ms is 80
++// samples, so a 5 ms pause is 40 samples (10 frames) of `Noise` after the
++// hangover the segmenter assumes.
++
++fn session(min_speech_ms: u64) -> (Harness, mpsc::Receiver<Segment>) {
++    let mut h = harness(VadPolicy::Offline);
++    let (tx, rx) = mpsc::channel();
++    let config = SegmenterConfig {
++        silence_ms: 5,
++        min_speech_ms,
++        max_utterance_ms: 45_000,
++    };
++    h.sink = h.sink.with_segments(config, tx);
++    (h, rx)
++}
++
++fn feed(h: &mut Harness, value: f32, frames: usize) {
++    for _ in 0..frames {
++        h.sink.process_chunk(chunk(&[value; FRAME], FRAME));
++    }
++}
++
++fn frames_of(values: &[f32]) -> Vec<f32> {
++    values.iter().flat_map(|&v| [v; FRAME]).collect()
++}
++
++#[test]
++fn segments_carry_every_emitted_sample_in_order() {
++    let (mut h, rx) = session(0);
++    feed(&mut h, 1.0, 1);
++    feed(&mut h, 2.0, 1);
++    feed(&mut h, 3.0, 1);
++    feed(&mut h, 0.0, 10); // pause: first cut
++    feed(&mut h, 4.0, 1);
++    feed(&mut h, 5.0, 1);
++    feed(&mut h, 0.0, 3); // too short to cut
++    feed(&mut h, 6.0, 1);
++    feed(&mut h, 0.0, 10); // pause: second cut
++    feed(&mut h, 7.0, 1);
++    feed(&mut h, 8.0, 1); // still speaking at stop
++
++    let segments: Vec<Segment> = rx.try_iter().collect();
++    let remainder = h.sink.finish().samples;
++    assert_eq!(
++        segments,
++        [
++            Segment {
++                seq: 0,
++                samples: frames_of(&[1.0, 2.0, 3.0]),
++            },
++            Segment {
++                seq: 1,
++                samples: frames_of(&[4.0, 5.0, 6.0]),
++            },
++        ]
++    );
++    assert_eq!(remainder, frames_of(&[7.0, 8.0]));
++
++    // Contiguous: the segments and the remainder are exactly what was
++    // emitted, with nothing lost or repeated at a cut.
++    let mut joined: Vec<f32> = segments.into_iter().flat_map(|s| s.samples).collect();
++    joined.extend(remainder);
++    assert_eq!(joined, *h.fed.lock().unwrap());
++}
++
++#[test]
++fn a_blip_is_dropped_and_takes_no_sequence_number() {
++    // 5 ms is 80 samples of voice, after the 40-sample hangover estimate.
++    let (mut h, rx) = session(5);
++    feed(&mut h, 1.0, 1);
++    feed(&mut h, 0.0, 10);
++    feed(&mut h, 2.0, 40);
++    feed(&mut h, 0.0, 10);
++
++    let segments: Vec<Segment> = rx.try_iter().collect();
++    assert_eq!(
++        segments,
++        [Segment {
++            seq: 0,
++            samples: vec![2.0; 40 * FRAME],
++        }]
++    );
++    assert!(h.sink.finish().samples.is_empty());
++}
++
++#[test]
++fn segmenting_never_resets_the_detector_between_cuts() {
++    let (mut h, rx) = session(0);
++    for _ in 0..3 {
++        feed(&mut h, 1.0, 2);
++        feed(&mut h, 0.0, 10);
++    }
++    assert_eq!(rx.try_iter().count(), 3);
++    assert_eq!(*h.resets.lock().unwrap(), 1, "only the sink's own start");
++}
++
++#[test]
++fn a_closed_segment_channel_does_not_stop_the_recording() {
++    let (mut h, rx) = session(0);
++    drop(rx);
++    feed(&mut h, 1.0, 2);
++    feed(&mut h, 0.0, 10);
++    feed(&mut h, 2.0, 1);
++    assert_eq!(h.sink.finish().samples, vec![2.0; FRAME]);
++}
++
++#[test]
++fn without_segments_a_long_pause_does_not_cut() {
++    let mut h = harness(VadPolicy::Offline);
++    feed(&mut h, 1.0, 2);
++    feed(&mut h, 0.0, 100);
++    feed(&mut h, 2.0, 1);
++    assert_eq!(h.sink.finish().samples, frames_of(&[1.0, 1.0, 2.0]));
++}
+-- 
+2.48.1.windows.1
+

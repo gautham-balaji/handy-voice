@@ -1,0 +1,198 @@
+From 5105ec1d08f9828cd58f5840fbe48c33e0854631 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:49:26 +0530
+Subject: [PATCH 10/16] feat: tag each session segment at its speech onset
+
+with_segments() takes an optional OnsetProbe, asked once when an
+utterance's first speech arrives; its answer travels with the Segment.
+The session uses it to record the foreground window for the focus
+guard. Blips drop their tag with their audio.
+---
+ src-tauri/src/audio_toolkit/audio/mod.rs      |  3 +-
+ src-tauri/src/audio_toolkit/audio/sink.rs     | 32 +++++++++++++-
+ .../src/audio_toolkit/audio/sink/tests.rs     | 43 ++++++++++++++++++-
+ 3 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/src-tauri/src/audio_toolkit/audio/mod.rs b/src-tauri/src/audio_toolkit/audio/mod.rs
+index fb4384a3..aff8c9ba 100644
+--- a/src-tauri/src/audio_toolkit/audio/mod.rs
++++ b/src-tauri/src/audio_toolkit/audio/mod.rs
+@@ -8,7 +8,8 @@ mod visualizer;
+ pub use decode::decode_audio_file;
+ pub use device::{list_output_devices, output_device_name, OutputDeviceInfo};
+ pub use sink::{
+-    AudioFrameCallback, CaptureSink, CaptureVad, CapturedAudio, LevelCallback, Segment, VadPolicy,
++    AudioFrameCallback, CaptureSink, CaptureVad, CapturedAudio, LevelCallback, OnsetProbe, Segment,
++    VadPolicy,
+ };
+ pub use utils::{read_wav_samples, save_wav_file, verify_wav_file};
+ pub use visualizer::AudioVisualiser;
+diff --git a/src-tauri/src/audio_toolkit/audio/sink.rs b/src-tauri/src/audio_toolkit/audio/sink.rs
+index abc7be4e..e73b3bdf 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink.rs
+@@ -86,13 +86,23 @@ pub struct Segment {
+     pub seq: u64,
+     /// 16 kHz mono samples that passed the VAD policy.
+     pub samples: Vec<f32>,
++    /// What the [`OnsetProbe`] answered when this utterance's speech began.
++    pub onset: Option<u64>,
+ }
+ 
++/// handy-voice: asked once per utterance, when its first speech arrives. Its
++/// answer travels with the utterance's [`Segment`] (Handy records the
++/// foreground window there, for the session focus guard).
++pub type OnsetProbe = Arc<dyn Fn() -> Option<u64> + Send + Sync + 'static>;
++
+ /// A session recording's cutter and where its segments go.
+ struct Segmenting {
+     segmenter: Segmenter,
+     segments: mpsc::Sender<Segment>,
+     next_seq: u64,
++    probe: Option<OnsetProbe>,
++    /// The probe's answer for the utterance being collected.
++    onset: Option<u64>,
+ }
+ 
+ /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
+@@ -154,11 +164,13 @@ impl CaptureSink {
+     /// handy-voice session mode: cut the recording into utterances as it
+     /// runs and send each on `segments`. The recorder keeps running across
+     /// cuts and the detector is not reset, so no audio is lost between
+-    /// segments. `finish` returns only what follows the last cut.
++    /// segments. `finish` returns only what follows the last cut. `probe`, if
++    /// given, is asked when each utterance's speech begins.
+     pub fn with_segments(
+         mut self,
+         config: SegmenterConfig,
+         segments: mpsc::Sender<Segment>,
++        probe: Option<OnsetProbe>,
+     ) -> Self {
+         let frame_samples = self.vad.frame_samples();
+         let timing = VadTiming {
+@@ -173,6 +185,8 @@ impl CaptureSink {
+             segmenter: Segmenter::new(config, timing),
+             segments,
+             next_seq: 0,
++            probe,
++            onset: None,
+         });
+         self
+     }
+@@ -220,10 +234,16 @@ impl CaptureSink {
+         let Some(seg) = self.segmenting.as_mut() else {
+             return;
+         };
++        // `len` samples were just emitted onto an empty buffer: this
++        // utterance's speech begins here.
++        if speech && self.samples.len() == len {
++            seg.onset = seg.probe.as_ref().and_then(|probe| probe());
++        }
+         let Some(cut) = seg.segmenter.push(speech, len) else {
+             return;
+         };
+         let samples = std::mem::take(&mut self.samples);
++        let onset = seg.onset.take();
+         if !cut.keeps_audio() {
+             log::debug!("Session: dropped a {}-sample blip", samples.len());
+             return;
+@@ -236,7 +256,15 @@ impl CaptureSink {
+             samples.len(),
+             cut
+         );
+-        if seg.segments.send(Segment { seq, samples }).is_err() {
++        if seg
++            .segments
++            .send(Segment {
++                seq,
++                samples,
++                onset,
++            })
++            .is_err()
++        {
+             log::warn!("Session: segment {} has no receiver; dropped", seq);
+         }
+     }
+diff --git a/src-tauri/src/audio_toolkit/audio/sink/tests.rs b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+index 4b94b8ab..5b627024 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink/tests.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+@@ -1,4 +1,6 @@
+-use super::{AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, Segment, VadPolicy};
++use super::{
++    AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, OnsetProbe, Segment, VadPolicy,
++};
+ use crate::audio_toolkit::segmenter::SegmenterConfig;
+ use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
+ use handy_recorder::{AudioChunk, Sink};
+@@ -191,7 +193,7 @@ fn session(min_speech_ms: u64) -> (Harness, mpsc::Receiver<Segment>) {
+         min_speech_ms,
+         max_utterance_ms: 45_000,
+     };
+-    h.sink = h.sink.with_segments(config, tx);
++    h.sink = h.sink.with_segments(config, tx, None);
+     (h, rx)
+ }
+ 
+@@ -228,10 +230,12 @@ fn segments_carry_every_emitted_sample_in_order() {
+             Segment {
+                 seq: 0,
+                 samples: frames_of(&[1.0, 2.0, 3.0]),
++                onset: None,
+             },
+             Segment {
+                 seq: 1,
+                 samples: frames_of(&[4.0, 5.0, 6.0]),
++                onset: None,
+             },
+         ]
+     );
+@@ -259,6 +263,7 @@ fn a_blip_is_dropped_and_takes_no_sequence_number() {
+         [Segment {
+             seq: 0,
+             samples: vec![2.0; 40 * FRAME],
++            onset: None,
+         }]
+     );
+     assert!(h.sink.finish().samples.is_empty());
+@@ -293,3 +298,37 @@ fn without_segments_a_long_pause_does_not_cut() {
+     feed(&mut h, 2.0, 1);
+     assert_eq!(h.sink.finish().samples, frames_of(&[1.0, 1.0, 2.0]));
+ }
++
++#[test]
++fn each_segment_carries_the_probe_answer_from_its_own_onset() {
++    let mut h = harness(VadPolicy::Offline);
++    let (tx, rx) = mpsc::channel();
++    let asked = Arc::new(Mutex::new(0u64));
++    let probe: OnsetProbe = {
++        let asked = Arc::clone(&asked);
++        Arc::new(move || {
++            let mut n = asked.lock().unwrap();
++            *n += 1;
++            Some(*n * 10)
++        })
++    };
++    let config = SegmenterConfig {
++        silence_ms: 5,
++        min_speech_ms: 5,
++        max_utterance_ms: 45_000,
++    };
++    h.sink = h.sink.with_segments(config, tx, Some(probe));
++
++    feed(&mut h, 1.0, 40); // utterance: probe answers 10
++    feed(&mut h, 0.0, 3);
++    feed(&mut h, 1.0, 5); // same utterance: not asked again
++    feed(&mut h, 0.0, 10);
++    feed(&mut h, 2.0, 1); // blip: probe answers 20, then dropped
++    feed(&mut h, 0.0, 10);
++    feed(&mut h, 3.0, 40); // utterance: probe answers 30
++    feed(&mut h, 0.0, 10);
++
++    let onsets: Vec<_> = rx.try_iter().map(|s| (s.seq, s.onset)).collect();
++    assert_eq!(onsets, [(0, Some(10)), (1, Some(30))]);
++    assert_eq!(*asked.lock().unwrap(), 3);
++}
+-- 
+2.48.1.windows.1
+

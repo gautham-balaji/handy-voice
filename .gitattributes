@@ -1,0 +1,2 @@
+# Patches must keep their exact bytes, or git am fails on another machine.
+patches/*.patch -text

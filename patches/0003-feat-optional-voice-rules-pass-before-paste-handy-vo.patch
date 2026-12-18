@@ -1,0 +1,357 @@
+From ac26529f714250786b994e5ef087d9b88ce13ab6 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:59:25 +0530
+Subject: [PATCH 03/16] feat: optional voice-rules pass before paste
+ (handy-voice)
+
+Spoken formatting ("new line", "bullet point") and a trailing "send"
+are deterministic rewrites that don't need an LLM, so run them in
+process instead of through a hook. Gated by the backend-only setting
+voice_rules_enabled, off by default; with it off the paste path is
+unchanged.
+
+The rules run after the transcription hook and only change what is
+pasted; history keeps the raw transcription. A detected "send" pastes
+with force_submit, and a lone "send" (no text left) presses the submit
+key without pasting instead of ending as "no text". Only lengths and
+flags are logged, at debug level.
+---
+ src-tauri/Cargo.lock       |   5 ++
+ src-tauri/Cargo.toml       |   3 +
+ src-tauri/src/actions.rs   | 150 +++++++++++++++++++++++++++----------
+ src-tauri/src/clipboard.rs |  27 +++++++
+ src-tauri/src/settings.rs  |  15 ++++
+ src/bindings.ts            |   7 +-
+ 6 files changed, 168 insertions(+), 39 deletions(-)
+
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index b0612f71..20eb2544 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -2525,6 +2525,7 @@ dependencies = [
+  "tempfile",
+  "tokio",
+  "transcribe-cpp",
++ "voice-rules",
+  "webkit2gtk-sys",
+  "webview2-com",
+  "whatlang",
+@@ -7665,6 +7666,10 @@ dependencies = [
+  "syn 2.0.117",
+ ]
+ 
++[[package]]
++name = "voice-rules"
++version = "0.1.0"
++
+ [[package]]
+ name = "vswhom"
+ version = "0.1.0"
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 241ad73f..665c0d50 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -96,6 +96,9 @@ tauri-plugin-dialog = "2.6"
+ hf-hub = { git = "https://github.com/cjpais/hf-hub", branch = "cancellable-downloads", features = [
+   "tokio",
+ ] }
++# handy-voice: spoken formatting and "send" rules (off unless
++# `voice_rules_enabled` is set). Lives outside this checkout.
++voice-rules = { path = "../../rules-engine" }
+ 
+ [target.'cfg(unix)'.dependencies]
+ signal-hook = "0.3"
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index 05640728..40287f69 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -98,6 +98,29 @@ fn finish_without_text(
+     emit_transcription_complete(app, empty_outcome(input_silent), sample_count, stop_time);
+ }
+ 
++/// handy-voice: when `enabled`, runs the `voice_rules` engine (spoken
++/// formatting, trailing "send") on the text about to be pasted. Returns the
++/// text to paste and whether to press the submit key after it. Disabled, the
++/// text passes through unchanged and nothing extra is submitted.
++fn apply_voice_rules(enabled: bool, text: String) -> (String, bool) {
++    if !enabled || text.is_empty() {
++        return (text, false);
++    }
++    let out = voice_rules::process(&text, &voice_rules::Config::default());
++    let changed = out.text != text;
++    if changed || out.submit {
++        // Lengths only: no transcript content in the log.
++        debug!(
++            "Voice rules applied: text changed={}, submit={} ({} -> {} chars)",
++            changed,
++            out.submit,
++            text.chars().count(),
++            out.text.chars().count()
++        );
++    }
++    (out.text, out.submit)
++}
++
+ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+ 
+ /// Deadline for the whole post-processing step, retries included. The HTTP
+@@ -885,7 +908,15 @@ impl ShortcutAction for TranscribeAction {
+                                 return;
+                             };
+ 
+-                            if final_text.is_empty() {
++                            // handy-voice rules, like the hook, change only
++                            // what gets pasted; history keeps the raw text.
++                            let (final_text, force_submit) = apply_voice_rules(
++                                get_settings(&ah).voice_rules_enabled,
++                                final_text,
++                            );
++
++                            // A lone "send" leaves no text but still submits.
++                            if final_text.is_empty() && !force_submit {
+                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
+                             } else {
+                                 let ah_clone = ah.clone();
+@@ -913,46 +944,56 @@ impl ShortcutAction for TranscribeAction {
+                                         // UI while this paste ran.
+                                         let owns_ui =
+                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
+-                                        let (outcome, notice) =
+-                                            match utils::paste(final_text, ah_clone.clone()) {
+-                                                Ok(utils::PasteOutcome::Pasted) => {
+-                                                    debug!(
+-                                                        "Text pasted successfully in {:?}",
+-                                                        paste_time.elapsed()
++                                        let pasted = if final_text.is_empty() {
++                                            utils::submit_without_paste(ah_clone.clone())
++                                        } else if force_submit {
++                                            utils::paste_with_options(
++                                                final_text,
++                                                ah_clone.clone(),
++                                                utils::PasteOptions { force_submit },
++                                            )
++                                        } else {
++                                            utils::paste(final_text, ah_clone.clone())
++                                        };
++                                        let (outcome, notice) = match pasted {
++                                            Ok(utils::PasteOutcome::Pasted) => {
++                                                debug!(
++                                                    "Text pasted successfully in {:?}",
++                                                    paste_time.elapsed()
++                                                );
++                                                // Leave a newer session's notice alone.
++                                                if owns_ui() {
++                                                    notices::clear(
++                                                        &ah_clone,
++                                                        NoticeSource::Dictation,
+                                                     );
+-                                                    // Leave a newer session's notice alone.
+-                                                    if owns_ui() {
+-                                                        notices::clear(
+-                                                            &ah_clone,
+-                                                            NoticeSource::Dictation,
+-                                                        );
+-                                                    }
+-                                                    let notice = post_process_failed.then(|| {
+-                                                        Notice::new(
+-                                                            NoticeCode::PostProcessFailed,
+-                                                            NoticeSource::Dictation,
+-                                                        )
+-                                                    });
+-                                                    (TranscriptionOutcome::Typed, notice)
+                                                 }
+-                                                Ok(utils::PasteOutcome::Blocked) => (
++                                                let notice = post_process_failed.then(|| {
++                                                    Notice::new(
++                                                        NoticeCode::PostProcessFailed,
++                                                        NoticeSource::Dictation,
++                                                    )
++                                                });
++                                                (TranscriptionOutcome::Typed, notice)
++                                            }
++                                            Ok(utils::PasteOutcome::Blocked) => (
++                                                TranscriptionOutcome::Failed,
++                                                Some(Notice::new(
++                                                    NoticeCode::PasteBlockedElevated,
++                                                    NoticeSource::Dictation,
++                                                )),
++                                            ),
++                                            Err(e) => {
++                                                error!("Failed to paste transcription: {}", e);
++                                                (
+                                                     TranscriptionOutcome::Failed,
+                                                     Some(Notice::new(
+-                                                        NoticeCode::PasteBlockedElevated,
++                                                        NoticeCode::PasteFailed,
+                                                         NoticeSource::Dictation,
+                                                     )),
+-                                                ),
+-                                                Err(e) => {
+-                                                    error!("Failed to paste transcription: {}", e);
+-                                                    (
+-                                                        TranscriptionOutcome::Failed,
+-                                                        Some(Notice::new(
+-                                                            NoticeCode::PasteFailed,
+-                                                            NoticeSource::Dictation,
+-                                                        )),
+-                                                    )
+-                                                }
+-                                            };
++                                                )
++                                            }
++                                        };
+                                         match (owns_ui(), notice) {
+                                             (true, Some(notice)) => {
+                                                 notices::raise(&ah_clone, notice)
+@@ -1113,9 +1154,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
+-        post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
+-        strip_think_block, PostProcessOutcome,
++        apply_voice_rules, complete_unless_cancelled, is_blank_transcription,
++        non_blank_post_processed_text, post_process_transcription, should_use_streaming_overlay,
++        strip_invisible_chars, strip_think_block, PostProcessOutcome,
+     };
+     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
+     use std::future;
+@@ -1126,6 +1167,39 @@ mod tests {
+     use std::thread;
+     use std::time::Duration;
+ 
++    fn rules(enabled: bool, text: &str) -> (String, bool) {
++        apply_voice_rules(enabled, text.to_string())
++    }
++
++    #[test]
++    fn voice_rules_disabled_pass_text_through() {
++        for text in ["Sounds good. Send.", "Hello new line world", "Send.", ""] {
++            assert_eq!(rules(false, text), (text.to_string(), false), "{text:?}");
++        }
++    }
++
++    #[test]
++    fn voice_rules_format_and_submit_when_enabled() {
++        assert_eq!(
++            rules(true, "Hello there, how are you?"),
++            ("Hello there, how are you?".to_string(), false)
++        );
++        assert_eq!(
++            rules(true, "Hello. New line. How are you?"),
++            ("Hello.\nHow are you?".to_string(), false)
++        );
++        assert_eq!(
++            rules(true, "Sounds good. Send."),
++            ("Sounds good.".to_string(), true)
++        );
++    }
++
++    #[test]
++    fn voice_rules_lone_send_submits_without_text() {
++        assert_eq!(rules(true, "Send."), (String::new(), true));
++        assert_eq!(rules(true, ""), (String::new(), false));
++    }
++
+     /// Settings that run unstructured post-processing against `base_url`.
+     fn post_process_settings(base_url: &str) -> AppSettings {
+         let mut settings = get_default_settings();
+diff --git a/src-tauri/src/clipboard.rs b/src-tauri/src/clipboard.rs
+index dff21b97..4e17a417 100644
+--- a/src-tauri/src/clipboard.rs
++++ b/src-tauri/src/clipboard.rs
+@@ -942,6 +942,33 @@ pub fn paste_with_options(
+     Ok(PasteOutcome::Blocked)
+ }
+ 
++/// Presses the configured auto-submit key without pasting anything, for a
++/// transcript that asked to submit but left no text (a lone "send"). Does
++/// nothing with `PasteMethod::None`. `Pasted` here means the key was sent.
++pub fn submit_without_paste(app_handle: AppHandle) -> Result<PasteOutcome, String> {
++    let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++    let settings = get_settings(&app_handle);
++    if !should_submit(false, true, settings.paste_method) {
++        info!("PasteMethod::None selected - skipping submit");
++        return Ok(PasteOutcome::Pasted);
++    }
++
++    // The submit key is a keystroke whatever the paste method, so an elevated
++    // window drops it just like a keyboard paste.
++    let blocked = crate::utils::foreground_window_is_elevated();
++    let auto_submit_key = settings.auto_submit_key;
++    let result = with_enigo(&app_handle, move |enigo| {
++        send_return_key(enigo, auto_submit_key)
++    });
++    if !blocked {
++        return result.map(|()| PasteOutcome::Pasted);
++    }
++    if let Err(e) = result {
++        log::warn!("Submit into an elevated window failed: {e}");
++    }
++    Ok(PasteOutcome::Blocked)
++}
++
+ fn paste_as_configured(
+     text: String,
+     app_handle: AppHandle,
+diff --git a/src-tauri/src/settings.rs b/src-tauri/src/settings.rs
+index 148b7fd1..f2a2c05c 100644
+--- a/src-tauri/src/settings.rs
++++ b/src-tauri/src/settings.rs
+@@ -572,6 +572,10 @@ pub struct AppSettings {
+     /// `overlay_position` (position `none` → style `None`).
+     #[serde(default = "default_overlay_style")]
+     pub overlay_style: OverlayStyle,
++    /// handy-voice, backend-only: run the `voice_rules` engine (spoken
++    /// formatting, trailing "send") on the text before it is pasted.
++    #[serde(default)]
++    pub voice_rules_enabled: bool,
+ }
+ 
+ fn default_model() -> String {
+@@ -1076,6 +1080,7 @@ pub fn get_default_settings() -> AppSettings {
+         language_detection: LanguageDetectionMode::default(),
+         language_detection_window_secs: default_language_detection_window_secs(),
+         overlay_style: default_overlay_style(),
++        voice_rules_enabled: false,
+     }
+ }
+ 
+@@ -1559,6 +1564,16 @@ mod tests {
+         assert!(settings.bindings.is_empty());
+     }
+ 
++    #[test]
++    fn voice_rules_are_off_by_default_and_stored_flag_is_read() {
++        assert!(!get_default_settings().voice_rules_enabled);
++        let missing: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
++        assert!(!missing.voice_rules_enabled);
++        let on: AppSettings =
++            serde_json::from_value(serde_json::json!({ "voice_rules_enabled": true })).unwrap();
++        assert!(on.voice_rules_enabled);
++    }
++
+     /// Frozen snapshot of a real v0.9.0-era settings store, as written to
+     /// disk. This pins backwards compatibility: it must always parse strictly
+     /// (no salvage). Schema migrations may then rewrite fields whose native
+diff --git a/src/bindings.ts b/src/bindings.ts
+index fc9c6ac2..9943a84d 100644
+--- a/src/bindings.ts
++++ b/src/bindings.ts
+@@ -1176,7 +1176,12 @@ language_detection_window_secs?: number;
+  * not gated on this — that follows model capability. Migrated from the old
+  * `overlay_position` (position `none` → style `None`).
+  */
+-overlay_style?: OverlayStyle }
++overlay_style?: OverlayStyle; 
++/**
++ * handy-voice, backend-only: run the `voice_rules` engine (spoken
++ * formatting, trailing "send") on the text before it is pasted.
++ */
++voice_rules_enabled?: boolean }
+ export type AudioDevice = { index: string; name: string; is_default: boolean }
+ export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
+ export type AutoUnavailableReason = 
+-- 
+2.48.1.windows.1
+

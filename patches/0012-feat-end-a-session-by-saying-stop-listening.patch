@@ -1,0 +1,454 @@
+From ffb12001e36b95ac386aa82b1002cbd476f20b95 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:01:05 +0530
+Subject: [PATCH 12/16] feat: end a session by saying "stop listening"
+
+Session utterances run the voice rules with control on, so "stop
+listening" (alone, or after a sentence break) is recognized even with
+voice rules off; formatting and send still follow that setting. The
+phrase is never pasted. Text before it is pasted first, then the worker
+sends Command::EndSession, which the coordinator maps to the normal
+Stop only while that session is still live and recording. Anything said
+after the phrase is dropped.
+---
+ src-tauri/src/actions.rs                   |  20 ++-
+ src-tauri/src/session.rs                   | 146 ++++++++++++++++++++-
+ src-tauri/src/transcription_coordinator.rs | 100 +++++++++++++-
+ 3 files changed, 259 insertions(+), 7 deletions(-)
+
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index c84ec8e9..376d5ac0 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -327,14 +327,27 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+ 
+                 // handy-voice rules, like the hook, change only
+                 // what gets pasted; history keeps the raw text.
+-                let (final_text, force_submit) =
+-                    apply_voice_rules(get_settings(&ah).voice_rules_enabled, final_text);
++                let (final_text, force_submit, control) = match &voice_session {
++                    // A session also listens for "stop listening", with or
++                    // without voice rules.
++                    Some(_) => {
++                        session::apply_rules(get_settings(&ah).voice_rules_enabled, final_text)
++                    }
++                    None => {
++                        let (text, submit) =
++                            apply_voice_rules(get_settings(&ah).voice_rules_enabled, final_text);
++                        (text, submit, None)
++                    }
++                };
+ 
+                 // A lone "send" leaves no text but still submits.
+                 if final_text.is_empty() && !force_submit {
+                     match &voice_session {
+                         // The session keeps listening: no end-of-dictation UI.
+-                        Some(s) => s.send(SessionReport::default()),
++                        Some(s) => s.send(SessionReport {
++                            control,
++                            ..SessionReport::default()
++                        }),
+                         None => finish_without_text(&ah, input_silent, sample_count, stop_time),
+                     }
+                 } else {
+@@ -463,6 +476,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+                                         )
+                                     }),
+                                     notice: raised,
++                                    control,
+                                 });
+                             }
+                         })
+diff --git a/src-tauri/src/session.rs b/src-tauri/src/session.rs
+index 86153cda..25e3453c 100644
+--- a/src-tauri/src/session.rs
++++ b/src-tauri/src/session.rs
+@@ -27,12 +27,14 @@ use crate::settings::{get_settings, AppSettings, ShortcutActivation};
+ use crate::shortcut;
+ use crate::tray::{set_tray_state, TrayIconState};
+ use crate::utils;
++use crate::TranscriptionCoordinator;
+ use log::{debug, error, info, warn};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+ use std::thread::JoinHandle;
+ use std::time::Instant;
+ use tauri::{AppHandle, Manager};
++use voice_rules::Control;
+ 
+ /// Detail of the notice raised when the focus guard holds an utterance back.
+ pub(crate) const FOCUS_CHANGED: &str = "The focused window changed after you started speaking, \
+@@ -162,6 +164,35 @@ pub(crate) struct SessionReport {
+     pub(crate) pasted: Option<PastedText>,
+     /// A notice now shows on the overlay.
+     pub(crate) notice: bool,
++    /// The utterance ended with a session control ("stop listening").
++    pub(crate) control: Option<Control>,
++}
++
++/// The voice rules for one session utterance: formatting and "send" follow
++/// `voice_rules_enabled`, and "stop listening" is always recognized, then
++/// removed from the text (owner decision 2). Returns the text to paste,
++/// whether to submit, and the control.
++pub(crate) fn apply_rules(formatting: bool, text: String) -> (String, bool, Option<Control>) {
++    if text.is_empty() {
++        return (text, false, None);
++    }
++    let config = voice_rules::Config {
++        enable_formatting: formatting,
++        enable_control: true,
++        ..voice_rules::Config::default()
++    };
++    let out = voice_rules::process(&text, &config);
++    if out.changed {
++        // Lengths only: no transcript content in the log.
++        debug!(
++            "Session rules applied: submit={}, control={:?} ({} -> {} chars)",
++            out.submit,
++            out.control,
++            text.chars().count(),
++            out.text.chars().count()
++        );
++    }
++    (out.text, out.submit, out.control)
+ }
+ 
+ /// How one session utterance's delivery differs from a normal recording's.
+@@ -194,6 +225,8 @@ impl SessionDelivery {
+ #[derive(Debug, Default)]
+ struct WorkerState {
+     last: Option<LastPaste>,
++    /// "Stop listening" was heard: whatever was said after it is dropped.
++    stopped: bool,
+ }
+ 
+ /// What the worker does once an utterance is delivered.
+@@ -202,21 +235,33 @@ struct AfterDelivery {
+     /// Leave the overlay alone: a notice is showing and will return to the
+     /// recording pill by itself.
+     notice_showing: bool,
++    /// Ask the coordinator to end the session.
++    end_session: bool,
+ }
+ 
+ impl WorkerState {
++    /// Whether the next utterance is still delivered.
++    fn accepts(&self) -> bool {
++        !self.stopped
++    }
++
+     /// `None`: the delivery ended without a report (cancelled).
+     fn on_report(&mut self, report: Option<SessionReport>) -> AfterDelivery {
+         let Some(report) = report else {
+             return AfterDelivery {
+                 notice_showing: false,
++                end_session: false,
+             };
+         };
+         if let Some(pasted) = &report.pasted {
+             self.last = Some(after_paste(self.last.take(), pasted));
+         }
++        // The text before "stop listening" was pasted above; now end, once.
++        let end_session = report.control == Some(Control::StopListening) && !self.stopped;
++        self.stopped |= end_session;
+         AfterDelivery {
+             notice_showing: report.notice,
++            end_session,
+         }
+     }
+ }
+@@ -379,6 +424,10 @@ fn run_worker(
+             debug!("Session {id}: cancelled; dropping an utterance");
+             continue;
+         }
++        if !state.accepts() {
++            debug!("Session {id}: dropping speech after \"stop listening\"");
++            continue;
++        }
+         delivered += 1;
+         let settings = get_settings(&app);
+         set_tray_state(&app, TrayIconState::Transcribing);
+@@ -415,6 +464,13 @@ fn run_worker(
+         if rm.was_cancelled_since(cancel_generation) {
+             continue;
+         }
++        if after.end_session {
++            info!("Session {id}: \"stop listening\" heard");
++            if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
++                coordinator.notify_end_session(id);
++            }
++            continue;
++        }
+         if shared.listening.load(Ordering::SeqCst) {
+             set_tray_state(&app, TrayIconState::Recording);
+             if !after.notice_showing {
+@@ -425,6 +481,12 @@ fn run_worker(
+     debug!("Session {id}: worker finished after {delivered} utterances");
+ }
+ 
++/// Whether session `id` is the live one. Asked on the coordinator thread,
++/// where sessions start and stop.
++pub fn is_live(id: u64) -> bool {
++    live().as_ref().is_some_and(|session| session.id == id)
++}
++
+ /// Ends the live session, if there is one, as the `Stop` effect: the
+ /// microphone goes off now with the end beep, and the words already said
+ /// are still pasted, in order, before the pipeline is finished (owner
+@@ -669,20 +731,21 @@ mod tests {
+         let mut state = WorkerState::default();
+         let after = state.on_report(Some(SessionReport {
+             pasted: Some(pasted(A, "One.", false)),
+-            notice: false,
++            ..SessionReport::default()
+         }));
+         assert_eq!(
+             after,
+             AfterDelivery {
+-                notice_showing: false
++                notice_showing: false,
++                end_session: false,
+             }
+         );
+         assert_eq!(state.last, last(A, "One."));
+ 
+         // Blocked by the focus guard: nothing reached a window, a notice shows.
+         let after = state.on_report(Some(SessionReport {
+-            pasted: None,
+             notice: true,
++            ..SessionReport::default()
+         }));
+         assert!(after.notice_showing);
+         assert_eq!(state.last, last(A, "One."), "unchanged");
+@@ -691,4 +754,81 @@ mod tests {
+         assert!(!state.on_report(None).notice_showing);
+         assert_eq!(state.last, last(A, "One."));
+     }
++
++    const STOP: Option<Control> = Some(Control::StopListening);
++
++    #[test]
++    fn stop_listening_is_heard_with_voice_rules_off() {
++        assert_eq!(
++            apply_rules(false, "Thanks. Stop listening.".into()),
++            ("Thanks.".into(), false, STOP)
++        );
++        assert_eq!(
++            apply_rules(false, "Stop listening.".into()),
++            (String::new(), false, STOP)
++        );
++        // Rules off: no formatting, no send.
++        assert_eq!(
++            apply_rules(false, "Okay. Send.".into()),
++            ("Okay. Send.".into(), false, None)
++        );
++    }
++
++    #[test]
++    fn stop_listening_with_voice_rules_on_keeps_formatting_and_send() {
++        assert_eq!(
++            apply_rules(true, "Okay. Send. Stop listening.".into()),
++            ("Okay.".into(), true, STOP)
++        );
++        assert_eq!(
++            apply_rules(true, "Hello new line world".into()),
++            ("Hello\nworld".into(), false, None)
++        );
++    }
++
++    #[test]
++    fn stop_listening_mid_sentence_is_plain_text() {
++        for formatting in [false, true] {
++            let text = "I will stop listening to music.";
++            assert_eq!(
++                apply_rules(formatting, text.into()),
++                (text.into(), false, None),
++                "formatting={formatting}"
++            );
++        }
++        assert_eq!(
++            apply_rules(true, String::new()),
++            (String::new(), false, None)
++        );
++    }
++
++    #[test]
++    fn stop_listening_ends_the_session_once_after_its_text_is_pasted() {
++        let mut state = WorkerState::default();
++        assert!(state.accepts());
++        let after = state.on_report(Some(SessionReport {
++            pasted: Some(pasted(A, "Thanks.", false)),
++            control: STOP,
++            ..SessionReport::default()
++        }));
++        assert!(after.end_session);
++        assert_eq!(state.last, last(A, "Thanks."), "its text was pasted first");
++        assert!(!state.accepts(), "speech after it is dropped");
++        let again = state.on_report(Some(SessionReport {
++            control: STOP,
++            ..SessionReport::default()
++        }));
++        assert!(!again.end_session, "asks only once");
++    }
++
++    #[test]
++    fn a_bare_stop_listening_pastes_nothing_and_ends() {
++        let mut state = WorkerState::default();
++        let after = state.on_report(Some(SessionReport {
++            control: STOP,
++            ..SessionReport::default()
++        }));
++        assert!(after.end_session);
++        assert_eq!(state.last, None);
++    }
+ }
+diff --git a/src-tauri/src/transcription_coordinator.rs b/src-tauri/src/transcription_coordinator.rs
+index 5445be9a..cc09fa0b 100644
+--- a/src-tauri/src/transcription_coordinator.rs
++++ b/src-tauri/src/transcription_coordinator.rs
+@@ -13,6 +13,8 @@ use tauri_specta::Event;
+ 
+ const DEBOUNCE: Duration = Duration::from_millis(30);
+ const RELEASE_GRACE: Duration = Duration::from_millis(50);
++/// The "hotkey" a session's own end request reports to the stop action.
++const END_SESSION_SOURCE: &str = "end-session";
+ 
+ /// Recording phase events for windows that follow along (onboarding's Try it).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+@@ -207,8 +209,16 @@ enum Effect {
+ /// Commands processed sequentially by the coordinator thread.
+ enum Command {
+     Input(InputEvent),
+-    Cancel { recording_was_active: bool },
++    Cancel {
++        recording_was_active: bool,
++    },
+     ProcessingFinished,
++    /// handy-voice: end hands-free session `session` from inside it (the
++    /// "stop listening" voice command, or its safety timeout). An internal
++    /// signal, never a simulated key press.
++    EndSession {
++        session: u64,
++    },
+ }
+ 
+ /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
+@@ -514,6 +524,21 @@ impl CoordinatorState {
+         }
+     }
+ 
++    /// handy-voice: a live session asked to end. A session is a locked
++    /// recording, so this ends it exactly as its next press would; anything
++    /// else (idle, already stopping, a key still held) is left alone.
++    fn on_end_session(&mut self) -> Option<Effect> {
++        let Stage::Recording(binding_id) = &self.stage else {
++            return None;
++        };
++        if !self.is_recording_locked() {
++            return None;
++        }
++        let binding_id = binding_id.clone();
++        self.pending_release = None;
++        Some(self.begin_processing(binding_id, END_SESSION_SOURCE.to_string()))
++    }
++
+     fn on_processing_finished(&mut self) -> Option<Effect> {
+         self.stage = Stage::Idle;
+         self.hold = None;
+@@ -639,6 +664,15 @@ impl TranscriptionCoordinator {
+                                 run_effect(&app, &mut state, effect);
+                             }
+                         }
++                        Command::EndSession { session } => {
++                            // Sessions start and stop only on this thread, so
++                            // this check can't race a newer session.
++                            if !crate::session::is_live(session) {
++                                debug!("Ignoring end of session {session}: not live");
++                            } else if let Some(effect) = state.on_end_session() {
++                                run_effect(&app, &mut state, effect);
++                            }
++                        }
+                     }
+                     if !was_locked && state.is_recording_locked() {
+                         emit_recording_phase(&app, RecordingPhase::Locked);
+@@ -725,6 +759,13 @@ impl TranscriptionCoordinator {
+         }
+     }
+ 
++    /// handy-voice: ask to end hands-free session `session`.
++    pub fn notify_end_session(&self, session: u64) {
++        if self.tx.send(Command::EndSession { session }).is_err() {
++            warn!("Transcription coordinator channel closed");
++        }
++    }
++
+     pub fn notify_processing_finished(&self) {
+         if self.tx.send(Command::ProcessingFinished).is_err() {
+             warn!("Transcription coordinator channel closed");
+@@ -1624,6 +1665,63 @@ mod tests {
+         assert_eq!(state.stage, Stage::Idle);
+     }
+ 
++    #[test]
++    fn end_session_stops_a_live_session_like_its_next_press() {
++        let t0 = Instant::now();
++        let mut state = session_started(t0);
++        assert!(matches!(
++            state.on_end_session(),
++            Some(Effect::Stop { ref binding_id, .. }) if binding_id == BINDING
++        ));
++        assert_eq!(state.stage, Stage::Processing);
++        assert!(state.on_end_session().is_none(), "already stopping");
++    }
++
++    #[test]
++    fn end_session_is_ignored_when_idle_or_draining() {
++        let mut idle = CoordinatorState::new();
++        assert!(idle.on_end_session().is_none());
++        assert_eq!(idle.stage, Stage::Idle);
++
++        let mode = ShortcutActivation::Toggle;
++        let t0 = Instant::now();
++        let mut draining = session_started(t0);
++        draining.on_input(input(mode, true), t0 + ms(5_000));
++        // A press remembered during the drain survives a late end request.
++        assert!(draining
++            .on_input(input(mode, true), t0 + ms(5_200))
++            .is_none());
++        assert!(draining.on_end_session().is_none());
++        assert_eq!(draining.stage, Stage::Processing);
++        assert!(matches!(
++            draining.on_processing_finished(),
++            Some(Effect::Start { .. })
++        ));
++    }
++
++    #[test]
++    fn end_session_never_stops_a_held_recording() {
++        let mode = ShortcutActivation::PushToTalk;
++        let mut state = CoordinatorState::new();
++        let t0 = Instant::now();
++        state.on_input(input(mode, true), t0);
++        assert!(state.on_end_session().is_none());
++        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
++    }
++
++    #[test]
++    fn a_press_after_a_spoken_stop_starts_the_next_session_after_the_drain() {
++        let mode = ShortcutActivation::Toggle;
++        let t0 = Instant::now();
++        let mut state = session_started(t0);
++        assert!(matches!(state.on_end_session(), Some(Effect::Stop { .. })));
++        assert!(state.on_input(input(mode, true), t0 + ms(3_000)).is_none());
++        assert!(matches!(
++            state.on_processing_finished(),
++            Some(Effect::Start { .. })
++        ));
++    }
++
+     /// Push-to-talk: even a very short press stops on release — there is no
+     /// tap-to-lock in this mode (hold threshold of zero).
+     #[test]
+-- 
+2.48.1.windows.1
+
