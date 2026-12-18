@@ -40,7 +40,7 @@ like having no file at all.
     "word", "label"
   ],
   "send_final_aliases": ["send", "sent"],
-  "send_exact_aliases": ["send", "sent", "sending", "sin", "sand", "cent", "seven", "7"],
+  "send_exact_aliases": ["send", "sent", "sending"],
   "stop_phrases": ["stop listening"],
   "replacements": []
 }
@@ -56,9 +56,24 @@ All matching ignores case. "Send" means: remove the phrase, paste the rest, then
 | `send_relaxed` | true / false | Also accept a `send_phrases` entry at the end with **no** punctuation before it ("Sounds good send"), unless the word just before it is in `send_blocked_prev`. `false` restores the strict rule above. |
 | `send_blocked_prev` | list of strings | Lowercase words that, right before a send phrase, mean it is ordinary speech for the relaxed rule: "I need **to** send", "Did **you** send it", "**Please** send it", "We **can't** send", "**Click** send". Punctuation around the word is ignored, and a curly apostrophe counts as a straight one. |
 | `send_final_aliases` | list of strings | Words that send as their own final sentence, like "send" does: "Sounds good. Sent." Not after a comma ("..., sent." stays text). |
-| `send_exact_aliases` | list of strings | Words that send only when they are the **whole** utterance (ignoring spaces and trailing punctuation): a lone "Seven." is a misheard "send". Never used inside longer speech, so "Let's meet at seven." stays as it is. |
+| `send_exact_aliases` | list of strings | Words that send only when they are the **whole** utterance (ignoring spaces and trailing punctuation): a lone "Sent." is a misheard "send". Never used inside longer speech. The defaults are only forms of "send"; see the next section before adding others. |
 | `stop_phrases` | list of strings | Phrases that end a hands-free session, as the whole utterance or after a sentence break or comma ("Thanks. Stop listening."). Heard in session mode even when voice rules are off. |
 | `replacements` | list of `{"from": "...", "to": "..."}` | Whole-phrase corrections applied first, in order, before any command is looked for. `from` matches case-insensitively and never inside a longer word. Only while voice rules are on. |
+
+### If your recognizer keeps mishearing a lone "send"
+
+Parakeet sometimes hears a lone "send" as "Seven.", "Sin." or "Sand." These are not default aliases, because in
+session mode a pause of 1200 ms makes the end of a sentence its own utterance: "Let's meet at... seven." would
+then send. If you see these misses (see the tuning checklist below) and accept that risk, add the words back:
+
+```json
+{
+  "send_exact_aliases": ["send", "sent", "sending", "seven", "7"]
+}
+```
+
+The risk: any utterance that is only "seven" or "7", such as an answer in a chat or the tail of a sentence after
+a pause, then pastes nothing and presses Enter. Add only words you rarely say on their own.
 
 ### Replacements example
 

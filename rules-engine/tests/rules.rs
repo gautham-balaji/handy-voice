@@ -239,8 +239,8 @@ fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
     ]);
 }
 #[test] fn send_exact_aliases_whole_utterance_only() {
-    let cases: Vec<(&str, &str, bool)> = ["Seven.", "seven", "  Seven.  ", "7", "7.", "Sent.", "sent", "Sending!",
-        "Sin.", "Sand", "CENT", "Send.", "send it", "Send message\n"]
+    let cases: Vec<(&str, &str, bool)> = ["Sent.", "sent", "  Sent.  ", "Sending!", "SENDING", "Send.", "send it",
+        "Send message\n"]
         .iter().map(|i| (*i, "", true)).collect();
     check(&Config::default(), &cases);
     check(&Config::default(), &[
@@ -254,6 +254,18 @@ fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
         same("Sense."),
         same("  Call me at seven  "),
     ]);
+}
+// Task 09, owner choice A: numbers and nouns are no longer default aliases (a lone "seven" is common in
+// session mode); a rules file can add them back.
+#[test] fn send_exact_aliases_default_is_send_sent_sending() {
+    assert_eq!(Config::default().send_exact_aliases, vec!["send", "sent", "sending"]);
+    check(&Config::default(), &[same("Seven."), same("seven"), same("  Seven.  "), same("7"), same("7."),
+        same("Sin."), same("Sand"), same("CENT")]);
+}
+#[test] fn send_exact_aliases_can_be_added_back() {
+    let c = json(r#"{"send_exact_aliases": ["send", "sent", "sending", "seven", "7"]}"#);
+    check(&c, &[("Seven.", "", true), ("  seven  ", "", true), ("7.", "", true),
+        same("Let's meet at seven."), same("Sand")]);
 }
 #[test] fn send_final_aliases_after_sentence_break() {
     check(&Config::default(), &[
@@ -288,7 +300,8 @@ fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
         ("Sounds good. Send.", "Sounds good.", true),
         ("Thanks, send it.", "Thanks", true),
         ("Send.", "", true),
-        ("Seven.", "", true),
+        ("Sent.", "", true),
+        same("Seven."),
     ]);
     // With the aliases emptied too, it is the rule as it was before them.
     let old = Config { send_exact_aliases: vec![], send_final_aliases: vec![], ..strict };
@@ -318,7 +331,8 @@ fn same(input: &str) -> (&str, &str, bool) { (input, input, false) }
     ]);
 }
 #[test] fn send_robustness_with_stop_listening() {
-    assert_eq!(ctl("Seven. Stop listening."), (String::new(), true, true, STOP));
+    assert_eq!(ctl("Sent. Stop listening."), (String::new(), true, true, STOP));
+    assert_eq!(ctl("Seven. Stop listening."), ("Seven.".into(), false, true, STOP));
     assert_eq!(ctl("Sounds good send. Stop listening."), ("Sounds good".into(), true, true, STOP));
     assert_eq!(ctl("Sounds good. Sent. Stop listening."), ("Sounds good.".into(), true, true, STOP));
     assert_eq!(ctl("I need to send. Stop listening."), ("I need to send.".into(), false, true, STOP));
@@ -431,9 +445,11 @@ fn doc_json_blocks() -> Vec<&'static str> {
 }
 #[test] fn rules_file_doc_example_is_the_defaults() {
     let blocks = doc_json_blocks();
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 3);
     assert_eq!(json(blocks[0]), Config::default());
-    let c = json(blocks[1]);
+    // The "mishearing a lone send" example adds seven and 7 back.
+    assert!(process("Seven.", &json(blocks[1])).submit);
+    let c = json(blocks[2]);
     assert_eq!(c.replacements, vec![repl("gautam", "Gautham"), repl("stop listing", "stop listening")]);
     let c = Config { enable_control: true, ..c };
     assert_eq!(process("Thanks. Stop listing.", &c).control, Some(voice_rules::Control::StopListening));
@@ -452,10 +468,12 @@ fn miss(cfg: &Config, input: &str) -> Option<&'static str> { process(input, cfg)
         ("Please send that.", Some("prev_blocked")),
         ("Something else, sent.", Some("no_break")),
         ("I already sent.", Some("no_break")),
-        ("Let's meet at seven.", Some("not_alone")),
-        ("Meet at 7", Some("not_alone")),
-        ("Sounds good. Seven.", Some("not_alone")),
         ("I am sending", Some("not_alone")),
+        ("It keeps sending.", Some("not_alone")),
+        // Not send-like with the default aliases (task 09).
+        ("Let's meet at seven.", None),
+        ("Meet at 7", None),
+        ("Sounds good. Seven.", None),
         // Sent, or no send-like last word: nothing to report.
         ("Sounds good send", None),
         ("Seven.", None),
@@ -469,6 +487,11 @@ fn miss(cfg: &Config, input: &str) -> Option<&'static str> { process(input, cfg)
     for (input, want) in cases {
         assert_eq!(miss(&d, input), *want, "input: {input:?}");
     }
+}
+#[test] fn send_miss_not_alone_for_an_added_alias() {
+    let c = json(r#"{"send_exact_aliases": ["seven"]}"#);
+    assert_eq!(miss(&c, "Let's meet at seven."), Some("not_alone"));
+    assert_eq!(miss(&c, "Seven."), None);
 }
 #[test] fn send_miss_strict_rule_reports_no_break() {
     let strict = Config { send_relaxed: false, ..Config::default() };

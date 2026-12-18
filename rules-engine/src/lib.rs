@@ -15,8 +15,10 @@
 //!     `send_blocked_prev` ("I need to send", "Did you send it").
 //!   - a final sentence that is one of `send_final_aliases` ("Sounds good.
 //!     Sent.": Parakeet often hears "send" as "sent").
-//!   - a whole utterance that is one of `send_exact_aliases` ("Seven.", "7"):
-//!     misheard lone "send"s, never matched inside longer speech.
+//!   - a whole utterance that is one of `send_exact_aliases` ("Sent.",
+//!     "Sending."): misheard lone "send"s, never matched inside longer
+//!     speech. Numbers and nouns ("seven") are not defaults; a rules file can
+//!     add them.
 //!
 //! A command word in the middle of normal speech ("I will send it
 //! tomorrow.") is never a send command.
@@ -62,7 +64,7 @@ pub enum SendMiss {
     /// A send phrase or final alias ended the utterance without the sentence
     /// break (or comma) it needs, and the relaxed rule does not apply.
     NoBreak,
-    /// An exact-only alias ("seven") ended longer speech.
+    /// An exact-only alias ("sending") ended longer speech.
     NotAlone,
 }
 
@@ -91,7 +93,7 @@ pub struct Config {
     /// comma. Relaxed rule: see `send_relaxed`.
     pub send_phrases: Vec<String>,
     /// Words that send only as the whole utterance, ignoring case, spaces and
-    /// trailing punctuation ("Seven." for a misheard "send").
+    /// trailing punctuation ("Sent." for a misheard "send").
     pub send_exact_aliases: Vec<String>,
     /// Words that send as their own final sentence, like "send" does
     /// ("Sounds good. Sent.").
@@ -133,9 +135,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             send_phrases: strings(&["send", "send it", "send message", "send that"]),
-            send_exact_aliases: strings(&[
-                "send", "sent", "sending", "sin", "sand", "cent", "seven", "7",
-            ]),
+            send_exact_aliases: strings(&["send", "sent", "sending"]),
             send_final_aliases: strings(&["send", "sent"]),
             send_relaxed: true,
             send_blocked_prev: strings(DEFAULT_BLOCKED_PREV),
