@@ -80,3 +80,7 @@ Delete `voice-rules.json` (or rename it). The next utterance uses the built-in d
 
 - The standalone `voice-rules` hook program (`rules-engine/src/bin`) does not read this file; it always uses
   the defaults.
+- With debug logging on, an utterance that ends in a "send"-like word but does not send logs one line,
+  `send_candidate_rejected reason=<code>`, with a reason code only, never your words: `prev_blocked` (the
+  word before the phrase is in `send_blocked_prev`), `no_break` (a sentence break or comma is needed),
+  `not_alone` (a `send_exact_aliases` word ended longer speech). It helps tune the lists above.

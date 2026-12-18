@@ -47,6 +47,34 @@ pub struct Output {
     /// from `text` and must never be pasted. Always `None` unless
     /// `Config::enable_control` is set.
     pub control: Option<Control>,
+    /// Diagnostics: the utterance ended in a "send"-like word, but no send
+    /// fired. Changes nothing else in the output. `None` while send is off.
+    pub send_miss: Option<SendMiss>,
+}
+
+/// Why a "send"-like ending did not send. Carries no text, so it is safe to
+/// log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendMiss {
+    /// A send phrase ended the utterance, but the relaxed rule refused it
+    /// because the word before it is in `send_blocked_prev`.
+    PrevBlocked,
+    /// A send phrase or final alias ended the utterance without the sentence
+    /// break (or comma) it needs, and the relaxed rule does not apply.
+    NoBreak,
+    /// An exact-only alias ("seven") ended longer speech.
+    NotAlone,
+}
+
+impl SendMiss {
+    /// A short, stable code for logs.
+    pub fn code(self) -> &'static str {
+        match self {
+            SendMiss::PrevBlocked => "prev_blocked",
+            SendMiss::NoBreak => "no_break",
+            SendMiss::NotAlone => "not_alone",
+        }
+    }
 }
 
 /// Session commands: they steer the dictation session, never pasted.
@@ -248,10 +276,13 @@ pub fn process(input: &str, cfg: &Config) -> Output {
     } else {
         (source.trim().to_string(), None)
     };
-    let (body, submit) = if cfg.enable_formatting && cfg.enable_send {
-        split_send(&rest, cfg)
+    let (body, submit, send_miss) = if cfg.enable_formatting && cfg.enable_send {
+        match split_send(&rest, cfg) {
+            SendCheck::Sent(body) => (body, true, None),
+            SendCheck::NotSent(miss) => (rest, false, miss),
+        }
     } else {
-        (rest, false)
+        (rest, false, None)
     };
     let (text, formatted) = if cfg.enable_formatting {
         format_body(&body, cfg)
@@ -266,6 +297,7 @@ pub fn process(input: &str, cfg: &Config) -> Output {
             submit: false,
             changed: replaced.is_some(),
             control: None,
+            send_miss,
         };
     }
     Output {
@@ -273,6 +305,7 @@ pub fn process(input: &str, cfg: &Config) -> Output {
         submit,
         changed: true,
         control,
+        send_miss,
     }
 }
 
@@ -336,7 +369,14 @@ enum SendKind {
     FinalAlias,
 }
 
-fn split_send(s: &str, cfg: &Config) -> (String, bool) {
+enum SendCheck {
+    /// Send fired; the text before the phrase.
+    Sent(String),
+    /// No send, and why if the ending looked like one.
+    NotSent(Option<SendMiss>),
+}
+
+fn split_send(s: &str, cfg: &Config) -> SendCheck {
     let trimmed = s.trim_end_matches(|c: char| c.is_whitespace() || ".!?,;:".contains(c));
     let whole = trimmed.trim_start();
     if cfg
@@ -344,7 +384,7 @@ fn split_send(s: &str, cfg: &Config) -> (String, bool) {
         .iter()
         .any(|a| !a.trim().is_empty() && whole.eq_ignore_ascii_case(a.trim()))
     {
-        return (String::new(), true);
+        return SendCheck::Sent(String::new());
     }
     let lower = trimmed.to_ascii_lowercase();
 
@@ -357,6 +397,8 @@ fn split_send(s: &str, cfg: &Config) -> (String, bool) {
     }
     candidates.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
 
+    // The longest candidate that ended the utterance and was refused.
+    let mut miss = None;
     for (p, kind) in candidates {
         if p.is_empty() || !lower.ends_with(&p) {
             continue;
@@ -366,10 +408,32 @@ fn split_send(s: &str, cfg: &Config) -> (String, bool) {
         let relaxed =
             kind == SendKind::Phrase && cfg.send_relaxed && relaxed_boundary_ok(before, cfg);
         if strict || relaxed {
-            return (body_before(before), true);
+            return SendCheck::Sent(body_before(before));
+        }
+        if miss.is_none() && ends_word(before) {
+            let relaxed_tried = kind == SendKind::Phrase && cfg.send_relaxed;
+            miss = Some(if relaxed_tried && before.ends_with(char::is_whitespace) {
+                SendMiss::PrevBlocked
+            } else {
+                SendMiss::NoBreak
+            });
         }
     }
-    (s.to_string(), false)
+    if miss.is_none() {
+        let ends_with_alias = cfg.send_exact_aliases.iter().any(|a| {
+            let a = a.trim().to_ascii_lowercase();
+            !a.is_empty() && lower.ends_with(&a) && ends_word(&trimmed[..lower.len() - a.len()])
+        });
+        if ends_with_alias {
+            miss = Some(SendMiss::NotAlone);
+        }
+    }
+    SendCheck::NotSent(miss)
+}
+
+/// Whether a word may start right after `before` (not glued, as in "resend").
+fn ends_word(before: &str) -> bool {
+    !before.ends_with(is_word_char)
 }
 
 /// The relaxed rule: a send phrase right after a word ("Sounds good send"),

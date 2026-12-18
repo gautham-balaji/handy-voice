@@ -438,3 +438,63 @@ fn doc_json_blocks() -> Vec<&'static str> {
     let c = Config { enable_control: true, ..c };
     assert_eq!(process("Thanks. Stop listing.", &c).control, Some(voice_rules::Control::StopListening));
 }
+
+// ---- diagnostics: why a "send"-like ending did not send (reason codes only)
+use voice_rules::SendMiss;
+
+fn miss(cfg: &Config, input: &str) -> Option<&'static str> { process(input, cfg).send_miss.map(SendMiss::code) }
+
+#[test] fn send_miss_reason_codes() {
+    let d = Config::default();
+    let cases: &[(&str, Option<&str>)] = &[
+        ("I need to send.", Some("prev_blocked")),
+        ("Did you send it", Some("prev_blocked")),
+        ("Please send that.", Some("prev_blocked")),
+        ("Something else, sent.", Some("no_break")),
+        ("I already sent.", Some("no_break")),
+        ("Let's meet at seven.", Some("not_alone")),
+        ("Meet at 7", Some("not_alone")),
+        ("Sounds good. Seven.", Some("not_alone")),
+        ("I am sending", Some("not_alone")),
+        // Sent, or no send-like last word: nothing to report.
+        ("Sounds good send", None),
+        ("Seven.", None),
+        ("Sounds good. Sent.", None),
+        ("Hello there.", None),
+        ("Please resend", None),
+        ("I will send it tomorrow.", None),
+        ("That makes sense.", None),
+        ("", None),
+    ];
+    for (input, want) in cases {
+        assert_eq!(miss(&d, input), *want, "input: {input:?}");
+    }
+}
+#[test] fn send_miss_strict_rule_reports_no_break() {
+    let strict = Config { send_relaxed: false, ..Config::default() };
+    assert_eq!(miss(&strict, "Sounds good send"), Some("no_break"));
+    assert_eq!(miss(&strict, "I need to send"), Some("no_break"));
+    assert_eq!(miss(&strict, "Thanks, send it."), None);
+    // Stuck to punctuation with no space: no break, not a blocked word.
+    assert_eq!(miss(&Config::default(), "Sounds good,send"), Some("no_break"));
+}
+#[test] fn send_miss_only_when_send_is_on() {
+    for c in [Config { enable_send: false, ..Config::default() }, Config { enable_formatting: false, ..session_cfg() }] {
+        assert_eq!(miss(&c, "I need to send."), None);
+        assert_eq!(miss(&c, "Let's meet at seven."), None);
+    }
+}
+#[test] fn send_miss_sees_text_after_control_and_replacements() {
+    assert_eq!(process("I need to send. Stop listening.", &session_cfg()).send_miss.map(SendMiss::code), Some("prev_blocked"));
+    let c = Config { replacements: vec![repl("sand", "send")], ..Config::default() };
+    assert_eq!(miss(&c, "I want to sand"), Some("prev_blocked"));
+}
+#[test] fn send_miss_does_not_change_the_output() {
+    let o = process("  I need to send.  ", &Config::default());
+    assert_eq!((o.text.as_str(), o.submit, o.changed), ("  I need to send.  ", false, false));
+}
+#[test] fn send_miss_codes_are_stable() {
+    assert_eq!(SendMiss::PrevBlocked.code(), "prev_blocked");
+    assert_eq!(SendMiss::NoBreak.code(), "no_break");
+    assert_eq!(SendMiss::NotAlone.code(), "not_alone");
+}
