@@ -21,7 +21,7 @@ Jarvis sends **real keystrokes and mouse-wheel events** to your desktop.
 
 ## Beeps
 Both play even with Handy's audio feedback off.
-- **Arm beep:** a short, high tone (880 Hz, 90 ms). You hear it after "Jarvis" alone. It does not depend on
+- **Arm beep:** a short, high tone (880 Hz, 250 ms). You hear it after "Jarvis" alone. It does not depend on
   your Windows sound scheme.
 - **Error beep:** the Windows "Critical Stop" sound. You hear it when a command is swallowed, blocked or
   rate-limited. If your sound scheme is "No sounds", you will not hear it.
