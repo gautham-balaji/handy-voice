@@ -1,0 +1,451 @@
+From 37dfea53ec221b926e9a8d434f4507dc39be9e2f Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 19:16:51 +0530
+Subject: [PATCH 38/53] feat: segments carry their cut, and a quiet sink mode
+
+---
+ src-tauri/src/audio_toolkit/audio/sink.rs     |  89 +++++--
+ .../src/audio_toolkit/audio/sink/tests.rs     | 217 +++++++++++++++++-
+ src-tauri/src/session.rs                      |   1 +
+ 3 files changed, 281 insertions(+), 26 deletions(-)
+
+diff --git a/src-tauri/src/audio_toolkit/audio/sink.rs b/src-tauri/src/audio_toolkit/audio/sink.rs
+index fe25cdd8..2b8445ab 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink.rs
+@@ -6,7 +6,7 @@ use handy_recorder::{AudioChunk, Sink};
+ use crate::audio_toolkit::{
+     audio::AudioVisualiser,
+     constants,
+-    segmenter::{Segmenter, SegmenterConfig, VadTiming},
++    segmenter::{Cut, Segmenter, SegmenterConfig, VadTiming},
+     vad::{frames_for_duration_ms, VadFrame, VoiceActivityDetector, VAD_ONSET_MS},
+ };
+ 
+@@ -95,6 +95,9 @@ pub struct Segment {
+     /// When its last speech frame arrived, before the pause that cut it
+     /// (not the cut itself, which comes a pause later).
+     pub speech_end: Option<Instant>,
++    /// Why it ended. `None` when nothing cut it (the words after the last
++    /// pause, handed over at stop).
++    pub cut: Option<Cut>,
+ }
+ 
+ /// handy-voice: asked once per utterance, when its first speech arrives. Its
+@@ -131,6 +134,8 @@ pub struct CaptureSink {
+     heard_sound: bool,
+     /// Session mode only: cuts `samples` into utterances while recording.
+     segmenting: Option<Segmenting>,
++    /// Standby only: see [`CaptureSink::quiet`].
++    quiet: bool,
+ }
+ 
+ /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
+@@ -168,6 +173,7 @@ impl CaptureSink {
+             samples: Vec::new(),
+             heard_sound: false,
+             segmenting: None,
++            quiet: false,
+         }
+     }
+ 
+@@ -203,6 +209,32 @@ impl CaptureSink {
+         self
+     }
+ 
++    /// handy-voice standby: nobody is dictating, so nothing leaves this sink
++    /// but its segments. No spectrum levels, no live audio feed, and no log
++    /// line that would record when someone was talking.
++    pub fn quiet(mut self) -> Self {
++        self.quiet = true;
++        self
++    }
++
++    /// handy-voice: starts a session recording (after `with_segments`) with
++    /// `samples` already heard, so an utterance that straddles the switch from
++    /// standby stays in one piece. They count as speech, and `onset` is the
++    /// probe's answer from when that speech began. The probe is still asked,
++    /// because it also tells the session that speech was heard.
++    pub fn with_seed(mut self, samples: &[f32], onset: Option<u64>) -> Self {
++        for (i, frame) in samples.chunks(self.vad.frame_samples()).enumerate() {
++            self.samples.extend_from_slice(frame);
++            self.segment(true, frame.len());
++            if i == 0 {
++                if let Some(seg) = self.segmenting.as_mut() {
++                    seg.onset = onset;
++                }
++            }
++        }
++        self
++    }
++
+     /// The detector, from a sink that never recorded (its start failed).
+     pub fn into_vad(self) -> CaptureVad {
+         self.vad
+@@ -213,7 +245,7 @@ impl CaptureSink {
+     pub fn finish(self) -> CapturedAudio {
+         // Diagnostic for audio still withheld when capture stopped; it is not
+         // conclusive in either direction.
+-        if self.policy != VadPolicy::Disabled {
++        if self.policy != VadPolicy::Disabled && !self.quiet {
+             if let Some(report) = self.vad.detector.tail_report() {
+                 log::debug!(
+                     "VAD at stop: withheld tail {} frames (~{}ms, {} voiced), in_speech={}, onset_counter={}, hangover_counter={}",
+@@ -235,9 +267,11 @@ impl CaptureSink {
+         }
+     }
+ 
+-    fn emit(samples: &mut Vec<f32>, on_audio: &AudioFrameCallback, frame: &[f32]) {
++    fn emit(samples: &mut Vec<f32>, on_audio: Option<&AudioFrameCallback>, frame: &[f32]) {
+         samples.extend_from_slice(frame);
+-        on_audio(frame);
++        if let Some(on_audio) = on_audio {
++            on_audio(frame);
++        }
+     }
+ 
+     /// Session mode: tell the segmenter what this frame was and, on a cut,
+@@ -264,28 +298,30 @@ impl CaptureSink {
+         let speech_start = seg.speech_start.take();
+         let speech_end = seg.last_speech.take();
+         if !cut.keeps_audio() {
+-            log::debug!("Session: dropped a {}-sample blip", samples.len());
++            if !self.quiet {
++                log::debug!("Session: dropped a {}-sample blip", samples.len());
++            }
+             return;
+         }
+         let seq = seg.next_seq;
+         seg.next_seq += 1;
+-        log::debug!(
+-            "Session: segment {} ({} samples, {:?})",
+-            seq,
+-            samples.len(),
+-            cut
+-        );
+-        if seg
+-            .segments
+-            .send(Segment {
++        if !self.quiet {
++            log::debug!(
++                "Session: segment {} ({} samples, {:?})",
+                 seq,
+-                samples,
+-                onset,
+-                speech_start,
+-                speech_end,
+-            })
+-            .is_err()
+-        {
++                samples.len(),
++                cut
++            );
++        }
++        let sent = seg.segments.send(Segment {
++            seq,
++            samples,
++            onset,
++            speech_start,
++            speech_end,
++            cut: Some(cut),
++        });
++        if sent.is_err() && !self.quiet {
+             log::warn!("Session: segment {} has no receiver; dropped", seq);
+         }
+     }
+@@ -302,12 +338,15 @@ impl Sink for CaptureSink {
+ 
+         // Mono by construction: the recorder mixes down or picks one channel.
+         let real = &chunk.samples[..chunk.valid_frames];
+-        if let Some(levels) = self.visualizer.feed(real) {
+-            (self.on_levels)(levels);
++        if !self.quiet {
++            if let Some(levels) = self.visualizer.feed(real) {
++                (self.on_levels)(levels);
++            }
+         }
++        let on_audio = (!self.quiet).then_some(&self.on_audio);
+ 
+         if self.policy == VadPolicy::Disabled {
+-            Self::emit(&mut self.samples, &self.on_audio, real);
++            Self::emit(&mut self.samples, on_audio, real);
+             self.segment(true, real.len());
+             return;
+         }
+@@ -321,7 +360,7 @@ impl Sink for CaptureSink {
+             .unwrap_or(VadFrame::Speech(chunk.samples))
+         {
+             VadFrame::Speech(frame) => {
+-                Self::emit(&mut self.samples, &self.on_audio, frame);
++                Self::emit(&mut self.samples, on_audio, frame);
+                 (true, frame.len())
+             }
+             VadFrame::Noise => (false, chunk.samples.len()),
+diff --git a/src-tauri/src/audio_toolkit/audio/sink/tests.rs b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+index 50deac06..f4324b11 100644
+--- a/src-tauri/src/audio_toolkit/audio/sink/tests.rs
++++ b/src-tauri/src/audio_toolkit/audio/sink/tests.rs
+@@ -1,7 +1,7 @@
+ use super::{
+     AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, OnsetProbe, Segment, VadPolicy,
+ };
+-use crate::audio_toolkit::segmenter::SegmenterConfig;
++use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
+ use crate::audio_toolkit::vad::{VadFrame, VoiceActivityDetector};
+ use handy_recorder::{AudioChunk, Sink};
+ use std::sync::{mpsc, Arc, Mutex};
+@@ -269,6 +269,7 @@ fn segments_carry_every_emitted_sample_in_order() {
+                 onset: None,
+                 speech_start: None,
+                 speech_end: None,
++                cut: Some(Cut::Pause),
+             },
+             Segment {
+                 seq: 1,
+@@ -276,6 +277,7 @@ fn segments_carry_every_emitted_sample_in_order() {
+                 onset: None,
+                 speech_start: None,
+                 speech_end: None,
++                cut: Some(Cut::Pause),
+             },
+         ]
+     );
+@@ -306,6 +308,7 @@ fn a_blip_is_dropped_and_takes_no_sequence_number() {
+             onset: None,
+             speech_start: None,
+             speech_end: None,
++            cut: Some(Cut::Pause),
+         }]
+     );
+     assert!(h.sink.finish().samples.is_empty());
+@@ -374,3 +377,215 @@ fn each_segment_carries_the_probe_answer_from_its_own_onset() {
+     assert_eq!(onsets, [(0, Some(10)), (1, Some(30))]);
+     assert_eq!(*asked.lock().unwrap(), 3);
+ }
++
++// handy-voice standby.
++
++/// 5 ms of silence cuts, and 25 ms (400 samples, 100 frames) is the length
++/// cap. The hard cut comes 5 s (20,000 frames) later.
++fn capped(max_utterance_ms: u64) -> (Harness, mpsc::Receiver<Segment>) {
++    let mut h = harness(VadPolicy::Offline);
++    let (tx, rx) = mpsc::channel();
++    let config = SegmenterConfig {
++        silence_ms: 5,
++        min_speech_ms: 0,
++        max_utterance_ms,
++    };
++    h.sink = h.sink.with_segments(config, tx, None);
++    (h, rx)
++}
++
++#[test]
++fn segments_carry_their_cut() {
++    let (mut h, rx) = capped(25);
++    feed(&mut h, 1.0, 2);
++    feed(&mut h, 0.0, 10); // a pause
++    feed(&mut h, 2.0, 101);
++    feed(&mut h, 0.0, 1); // the first silence past the cap
++    feed(&mut h, 3.0, 20_100); // no silence at all
++
++    let cuts: Vec<_> = rx.try_iter().map(|s| (s.seq, s.cut)).collect();
++    assert_eq!(
++        cuts,
++        [
++            (0, Some(Cut::Pause)),
++            (1, Some(Cut::MaxLength)),
++            (2, Some(Cut::HardCut)),
++        ]
++    );
++}
++
++/// Keeps the log lines of the threads that ask for it. Lines from other
++/// tests' threads are dropped unformatted.
++struct ThreadLog;
++
++thread_local! {
++    static LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
++}
++
++impl log::Log for ThreadLog {
++    fn enabled(&self, _: &log::Metadata) -> bool {
++        true
++    }
++
++    fn log(&self, record: &log::Record) {
++        LINES.with_borrow_mut(|lines| {
++            if let Some(lines) = lines {
++                lines.push(record.args().to_string());
++            }
++        });
++    }
++
++    fn flush(&self) {}
++}
++
++/// The log lines `run` writes on this thread.
++fn logged(run: impl FnOnce()) -> Vec<String> {
++    static INSTALL: std::sync::Once = std::sync::Once::new();
++    INSTALL.call_once(|| {
++        log::set_logger(&ThreadLog).expect("no other test installs a logger");
++        log::set_max_level(log::LevelFilter::Debug);
++    });
++    LINES.set(Some(Vec::new()));
++    run();
++    LINES.take().unwrap_or_default()
++}
++
++/// What one sink gave its callbacks, its segments and its log for the same
++/// audio: an utterance, a blip, an utterance with no receiver, and a rest.
++fn outputs(quiet: bool) -> (usize, usize, Vec<Segment>, Vec<f32>, Vec<String>) {
++    let levels = Arc::new(Mutex::new(0usize));
++    let fed = Arc::new(Mutex::new(0usize));
++    let on_levels: LevelCallback = {
++        let levels = Arc::clone(&levels);
++        Arc::new(move |_| *levels.lock().unwrap() += 1)
++    };
++    let on_audio: AudioFrameCallback = {
++        let fed = Arc::clone(&fed);
++        Arc::new(move |frame: &[f32]| *fed.lock().unwrap() += frame.len())
++    };
++    let vad = ScriptedVad {
++        frame_samples: FRAME,
++        ..Default::default()
++    };
++    let (tx, rx) = mpsc::channel();
++    let (ready, _waiter) = mpsc::channel();
++    let config = SegmenterConfig {
++        silence_ms: 5,
++        min_speech_ms: 5,
++        max_utterance_ms: 45_000,
++    };
++    let vad = CaptureVad::new(Box::new(vad), 10, 20);
++    let sink = CaptureSink::new(vad, VadPolicy::Offline, on_levels, on_audio, ready);
++    let mut sink = sink.with_segments(config, tx, None);
++    if quiet {
++        sink = sink.quiet();
++    }
++    let feed = |sink: &mut CaptureSink, value: f32, frames: usize| {
++        for _ in 0..frames {
++            sink.process_chunk(chunk(&[value; FRAME], FRAME));
++        }
++    };
++    let mut segments = Vec::new();
++    let mut rest = Vec::new();
++    let lines = logged(|| {
++        feed(&mut sink, 1.0, 200);
++        feed(&mut sink, 0.0, 10);
++        feed(&mut sink, 2.0, 1);
++        feed(&mut sink, 0.0, 10);
++        segments = rx.try_iter().map(untimed).collect();
++        drop(rx);
++        feed(&mut sink, 3.0, 200);
++        feed(&mut sink, 0.0, 10);
++        feed(&mut sink, 4.0, 3);
++        rest = sink.finish().samples;
++    });
++    let (levels, fed) = (*levels.lock().unwrap(), *fed.lock().unwrap());
++    (levels, fed, segments, rest, lines)
++}
++
++#[test]
++fn a_quiet_sink_gives_out_only_its_segments() {
++    let (levels, fed, segments, rest, lines) = outputs(false);
++    assert!(levels > 0, "the visualizer runs");
++    assert_eq!(fed, 404 * FRAME);
++    assert_eq!(
++        lines.len(),
++        4,
++        "segment, blip, segment, no receiver: {lines:?}"
++    );
++
++    let quiet = outputs(true);
++    assert_eq!((quiet.0, quiet.1), (0, 0), "no levels and no live audio");
++    assert_eq!(quiet.4, Vec::<String>::new(), "no log lines");
++    assert_eq!((quiet.2, quiet.3), (segments, rest), "the same audio");
++}
++
++#[test]
++fn a_quiet_sink_still_reports_readiness_and_silence() {
++    let mut h = harness(VadPolicy::Offline);
++    h.sink = h.sink.quiet();
++    feed(&mut h, 0.0, 2);
++    assert!(h.ready.try_recv().is_ok());
++    assert!(h.sink.finish().input_silent);
++}
++
++/// A session sink with a 5 ms minimum of voice, whose probe answers 7.
++fn seeded(seed: &[f32]) -> (Harness, mpsc::Receiver<Segment>, Arc<Mutex<usize>>) {
++    let mut h = harness(VadPolicy::Offline);
++    let (tx, rx) = mpsc::channel();
++    let asked = Arc::new(Mutex::new(0));
++    let probe: OnsetProbe = {
++        let asked = Arc::clone(&asked);
++        Arc::new(move || {
++            *asked.lock().unwrap() += 1;
++            Some(7)
++        })
++    };
++    let config = SegmenterConfig {
++        silence_ms: 5,
++        min_speech_ms: 5,
++        max_utterance_ms: 45_000,
++    };
++    let sink = h.sink.with_segments(config, tx, Some(probe));
++    h.sink = sink.with_seed(seed, Some(3));
++    (h, rx, asked)
++}
++
++#[test]
++fn a_seed_starts_the_first_segment_and_keeps_its_own_onset() {
++    let seed = vec![9.0; 30 * FRAME + 1]; // not whole frames
++    let (mut h, rx, asked) = seeded(&seed);
++    assert_eq!(*asked.lock().unwrap(), 1, "the session hears the seed");
++    feed(&mut h, 1.0, 5);
++    feed(&mut h, 0.0, 10);
++    feed(&mut h, 2.0, 40);
++    feed(&mut h, 0.0, 10);
++
++    let segments: Vec<Segment> = rx.try_iter().collect();
++    assert_eq!(segments.len(), 2);
++    assert_eq!(segments[0].samples, [seed, vec![1.0; 5 * FRAME]].concat());
++    assert_eq!(segments[0].onset, Some(3), "from standby, not the probe");
++    assert!(segments[0].speech_start <= segments[0].speech_end);
++    assert!(segments[0].speech_start.is_some());
++    assert_eq!(segments[1].samples, vec![2.0; 40 * FRAME]);
++    assert_eq!(segments[1].onset, Some(7));
++    assert!(h.sink.finish().samples.is_empty());
++}
++
++#[test]
++fn a_seed_counts_as_speech() {
++    // 30 frames of voice and 10 that stand for the hangover: enough alone.
++    let (mut h, rx, _) = seeded(&[9.0; 40 * FRAME]);
++    feed(&mut h, 0.0, 10);
++    assert_eq!(rx.try_iter().count(), 1, "kept with no further speech");
++}
++
++#[test]
++fn an_empty_seed_changes_nothing() {
++    let (mut h, rx, asked) = seeded(&[]);
++    assert_eq!(*asked.lock().unwrap(), 0);
++    feed(&mut h, 1.0, 40);
++    feed(&mut h, 0.0, 10);
++    let segments: Vec<_> = rx.try_iter().map(|s| (s.samples.len(), s.onset)).collect();
++    assert_eq!(segments, [(40 * FRAME, Some(7))]);
++}
+diff --git a/src-tauri/src/session.rs b/src-tauri/src/session.rs
+index 5be60110..ac04e26c 100644
+--- a/src-tauri/src/session.rs
++++ b/src-tauri/src/session.rs
+@@ -686,6 +686,7 @@ pub fn stop_if_live(app: &AppHandle) -> bool {
+                     onset,
+                     speech_start: None,
+                     speech_end: None,
++                    cut: None,
+                 });
+             }
+         }
+-- 
+2.48.1.windows.1
+

@@ -1,0 +1,78 @@
+From ddda1bbb8659e6b53325fdbd669b7bc23294541e Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 19:21:50 +0530
+Subject: [PATCH 40/53] feat: backend-only standby_enabled setting, off by
+ default
+
+---
+ src-tauri/src/settings.rs | 27 +++++++++++++++++++++++++++
+ src/bindings.ts           |  1 +
+ 2 files changed, 28 insertions(+)
+
+diff --git a/src-tauri/src/settings.rs b/src-tauri/src/settings.rs
+index f40a9219..f40141d1 100644
+--- a/src-tauri/src/settings.rs
++++ b/src-tauri/src/settings.rs
+@@ -586,6 +586,11 @@ pub struct AppSettings {
+     // so the generated bindings gain only the field.
+     #[serde(default)]
+     pub jarvis_enabled: bool,
++    // handy-voice, backend-only: listen for "Hey Jarvis" while nobody is
++    // dictating. Nothing reads it yet. The rules file can change the phrases
++    // but never turn this on. A plain comment, like the one above.
++    #[serde(default)]
++    pub standby_enabled: bool,
+     /// handy-voice session: silence after speech that ends an utterance, VAD
+     /// hangover included.
+     #[serde(default = "default_session_silence_ms")]
+@@ -1129,6 +1134,7 @@ pub fn get_default_settings() -> AppSettings {
+         voice_rules_enabled: false,
+         session_mode_enabled: false,
+         jarvis_enabled: false,
++        standby_enabled: false,
+         session_silence_ms: default_session_silence_ms(),
+         session_min_speech_ms: default_session_min_speech_ms(),
+         session_max_utterance_s: default_session_max_utterance_s(),
+@@ -1647,6 +1653,27 @@ mod tests {
+         assert!(back.jarvis_enabled);
+     }
+ 
++    #[test]
++    fn standby_is_off_by_default_and_stored_flag_is_read() {
++        assert!(!get_default_settings().standby_enabled);
++        // A store from before standby has no such key, whatever else is on.
++        let old: AppSettings = serde_json::from_value(serde_json::json!({
++            "session_mode_enabled": true,
++            "jarvis_enabled": true,
++        }))
++        .unwrap();
++        assert!(!old.standby_enabled);
++        let on: AppSettings =
++            serde_json::from_value(serde_json::json!({ "standby_enabled": true })).unwrap();
++        assert!(on.standby_enabled);
++        assert!(!on.jarvis_enabled, "a separate switch");
++        // Round trip: the flag is written and read back.
++        let written = serde_json::to_value(&on).unwrap();
++        assert_eq!(written["standby_enabled"], serde_json::json!(true));
++        let back: AppSettings = serde_json::from_value(written).unwrap();
++        assert!(back.standby_enabled);
++    }
++
+     fn assert_session_defaults(settings: &AppSettings) {
+         assert!(!settings.session_mode_enabled);
+         assert_eq!(settings.session_silence_ms, 1200);
+diff --git a/src/bindings.ts b/src/bindings.ts
+index e7191396..f133edd3 100644
+--- a/src/bindings.ts
++++ b/src/bindings.ts
+@@ -1188,6 +1188,7 @@ voice_rules_enabled?: boolean;
+  */
+ session_mode_enabled?: boolean; 
+ jarvis_enabled?: boolean; 
++standby_enabled?: boolean; 
+ /**
+  * handy-voice session: silence after speech that ends an utterance, VAD
+  * hangover included.
+-- 
+2.48.1.windows.1
+

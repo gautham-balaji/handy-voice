@@ -1,7 +1,7 @@
 From ac26529f714250786b994e5ef087d9b88ce13ab6 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:59:25 +0530
-Subject: [PATCH 03/31] feat: optional voice-rules pass before paste
+Subject: [PATCH 03/53] feat: optional voice-rules pass before paste
  (handy-voice)
 
 Spoken formatting ("new line", "bullet point") and a trailing "send"

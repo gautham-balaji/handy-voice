@@ -1,0 +1,2355 @@
+From 740d65cdf8c66adfca4a27b51c5142863a83c083 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 22:07:18 +0530
+Subject: [PATCH 47/53] feat: standby indicators in the tray and the overlay
+
+---
+ src-tauri/src/lib.rs                    |   3 +
+ src-tauri/src/overlay.rs                | 240 +++++++++-
+ src-tauri/src/standby.rs                | 584 ++++++++++++++++++++++--
+ src-tauri/src/tray.rs                   | 229 +++++++++-
+ src/i18n/locales/ar/translation.json    |   8 +-
+ src/i18n/locales/bg/translation.json    |   8 +-
+ src/i18n/locales/ca/translation.json    |   8 +-
+ src/i18n/locales/cs/translation.json    |   8 +-
+ src/i18n/locales/da/translation.json    |   8 +-
+ src/i18n/locales/de/translation.json    |   8 +-
+ src/i18n/locales/en/translation.json    |   8 +-
+ src/i18n/locales/es/translation.json    |   8 +-
+ src/i18n/locales/fr/translation.json    |   8 +-
+ src/i18n/locales/he/translation.json    |   8 +-
+ src/i18n/locales/hi/translation.json    |   8 +-
+ src/i18n/locales/hu/translation.json    |   8 +-
+ src/i18n/locales/hy/translation.json    |   8 +-
+ src/i18n/locales/id/translation.json    |   8 +-
+ src/i18n/locales/it/translation.json    |   8 +-
+ src/i18n/locales/ja/translation.json    |   8 +-
+ src/i18n/locales/ko/translation.json    |   8 +-
+ src/i18n/locales/ne/translation.json    |   8 +-
+ src/i18n/locales/nl/translation.json    |   8 +-
+ src/i18n/locales/pl/translation.json    |   8 +-
+ src/i18n/locales/pt/translation.json    |   8 +-
+ src/i18n/locales/ru/translation.json    |   8 +-
+ src/i18n/locales/sv/translation.json    |   8 +-
+ src/i18n/locales/th/translation.json    |   8 +-
+ src/i18n/locales/tr/translation.json    |   8 +-
+ src/i18n/locales/uk/translation.json    |   8 +-
+ src/i18n/locales/vi/translation.json    |   8 +-
+ src/i18n/locales/zh-TW/translation.json |   8 +-
+ src/i18n/locales/zh/translation.json    |   8 +-
+ src/overlay/RecordingOverlay.tsx        |  20 +-
+ 34 files changed, 1205 insertions(+), 103 deletions(-)
+
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 1ef1e6b7..6eaf1561 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -326,6 +326,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
+                 transcription_manager.request_unload();
+                 log::info!("Model unloaded via tray.");
+             }
++            "standby" => {
++                standby::tray_clicked(app);
++            }
+             "cancel" => {
+                 use crate::utils::cancel_current_operation;
+ 
+diff --git a/src-tauri/src/overlay.rs b/src-tauri/src/overlay.rs
+index 7bf17bcf..f1d8d17d 100644
+--- a/src-tauri/src/overlay.rs
++++ b/src-tauri/src/overlay.rs
+@@ -3,6 +3,7 @@ use crate::notices::Notice;
+ use crate::settings;
+ use crate::settings::{OverlayPosition, OverlayStyle};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Arc;
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+ 
+@@ -535,6 +536,7 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+         return;
+     }
+     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
++    OVERLAY_NOTICE_SHOWING.store(false, Ordering::SeqCst);
+     OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
+ 
+     // The rest queries monitors and the cursor and mutates window geometry. On
+@@ -682,6 +684,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+         return;
+     }
+     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
++    OVERLAY_NOTICE_SHOWING.store(true, Ordering::SeqCst);
+ 
+     let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
+     let handle = app_handle.clone();
+@@ -779,14 +782,23 @@ static OVERLAY_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+ /// Set while the overlay shows a recording or transcribing session.
+ static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
+ 
++/// Set while the overlay shows a notice.
++static OVERLAY_NOTICE_SHOWING: AtomicBool = AtomicBool::new(false);
++
+ /// Whether the overlay's current session uses the Live window. The style alone
+ /// can't say: a model that doesn't stream gets the compact pill under Live too.
+ static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
+ 
+-/// Hides the recording overlay window with fade-out animation
++/// Hides the recording overlay window with fade-out animation. While standby
++/// listens, its pill takes the place of whatever was shown instead.
+ pub fn hide_recording_overlay(app_handle: &AppHandle) {
+     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
++    OVERLAY_NOTICE_SHOWING.store(false, Ordering::SeqCst);
+     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
++    if after_hide(wanted_standby_pill()) == AfterHide::ShowStandbyPill {
++        sync_standby_pill(app_handle);
++        return;
++    }
+     // Always hide the overlay regardless of settings - if setting was changed while recording,
+     // we still want to hide it properly
+     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+@@ -798,17 +810,203 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
+         // Hide the window after a short delay to allow animation to complete,
+         // unless a newer session has shown the overlay again by then.
+         let window_clone = overlay_window.clone();
++        let handle = app_handle.clone();
+         std::thread::spawn(move || {
+             std::thread::sleep(std::time::Duration::from_millis(300));
+             if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != scheduled_at {
+                 log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
+-                return;
++            } else {
++                let _ = window_clone.hide();
++            }
++            // Standby may have asked for its pill while this hide was under
++            // way, just before the event or the hide() above.
++            if wanted_standby_pill().is_some() {
++                sync_standby_pill(&handle);
+             }
+-            let _ = window_clone.hide();
+         });
+     }
+ }
+ 
++// ---- handy-voice: the standby pill
++
++const STANDBY_STATE: &str = "standby";
++
++/// The request for the standby pill while standby listens, else 0. The pill
++/// shows for as long as it's set, whatever `overlay_style` says, and nothing
++/// here hides it on a timer.
++static STANDBY_PILL: AtomicU64 = AtomicU64::new(0);
++
++/// The show generation of the pill; it's on screen while this matches
++/// `OVERLAY_SHOW_GENERATION`.
++static STANDBY_PILL_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
++
++/// Asks the overlay page whether it draws the pill. The window may show before
++/// the page listens for events, and an empty window is no indicator.
++const STANDBY_PILL_DRAWN: &str = "document.querySelector('[data-standby]') !== null";
++
++/// When to ask. The page needs a moment to draw, or a few seconds to load when
++/// the app has just started.
++fn pill_checks() -> impl Iterator<Item = Duration> {
++    [20u64, 30, 50, 100, 100, 200, 500]
++        .into_iter()
++        .chain(std::iter::repeat_n(1000, 20))
++        .map(Duration::from_millis)
++}
++
++fn wanted_standby_pill() -> Option<u64> {
++    match STANDBY_PILL.load(Ordering::SeqCst) {
++        0 => None,
++        request => Some(request),
++    }
++}
++
++/// What a hide leaves on the screen.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum AfterHide {
++    Nothing,
++    ShowStandbyPill,
++}
++
++/// Whoever hides the overlay may be late: a paste that outlives its dictation,
++/// or the end of a session. None of them may take the pill down.
++fn after_hide(standby_pill: Option<u64>) -> AfterHide {
++    match standby_pill {
++        Some(_) => AfterHide::ShowStandbyPill,
++        None => AfterHide::Nothing,
++    }
++}
++
++/// What [`sync_standby_pill`] does on the main thread.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum PillStep {
++    Show(u64),
++    /// A dictation or a notice is on the overlay. Its end brings the pill.
++    Wait,
++    Hide,
++    Nothing,
++}
++
++fn pill_step(wanted: Option<u64>, covered: bool, on_screen: bool) -> PillStep {
++    match wanted {
++        Some(_) if covered => PillStep::Wait,
++        Some(request) => PillStep::Show(request),
++        None if on_screen => PillStep::Hide,
++        None => PillStep::Nothing,
++    }
++}
++
++/// Records whether the standby pill should show, for the [`sync_standby_pill`]
++/// that must follow. Only that is done here, so it never waits for anything.
++pub fn want_standby_pill(request: Option<u64>) {
++    STANDBY_PILL.store(request.unwrap_or(0), Ordering::SeqCst);
++}
++
++/// Whether there is an overlay window to show the pill in.
++pub fn has_window(app_handle: &AppHandle) -> bool {
++    app_handle.get_webview_window("recording_overlay").is_some()
++}
++
++/// Shows or hides the standby pill, as [`want_standby_pill`] said. Standby is
++/// told once the pill is drawn, or that it can't be.
++pub fn sync_standby_pill(app_handle: &AppHandle) {
++    let handle = app_handle.clone();
++    // On the main thread for the same reason as show_overlay_state.
++    let posted = app_handle.run_on_main_thread(move || {
++        let covered = OVERLAY_SESSION_SHOWING.load(Ordering::SeqCst)
++            || OVERLAY_NOTICE_SHOWING.load(Ordering::SeqCst);
++        match pill_step(wanted_standby_pill(), covered, pill_on_screen()) {
++            PillStep::Show(request) => show_standby_pill_on_main(&handle, request),
++            PillStep::Hide => {
++                STANDBY_PILL_GENERATION.store(u64::MAX, Ordering::SeqCst);
++                hide_recording_overlay(&handle);
++            }
++            PillStep::Wait | PillStep::Nothing => {}
++        }
++    });
++    if let (Err(_), Some(request)) = (posted, wanted_standby_pill()) {
++        crate::standby::pill_answers(app_handle, request, false);
++    }
++}
++
++fn pill_on_screen() -> bool {
++    STANDBY_PILL_GENERATION.load(Ordering::SeqCst) == OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst)
++}
++
++fn show_standby_pill_on_main(app_handle: &AppHandle, request: u64) {
++    if !has_window(app_handle) {
++        crate::standby::pill_answers(app_handle, request, false);
++        return;
++    }
++    show_overlay_state_on_main(app_handle, STANDBY_STATE);
++    let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
++    STANDBY_PILL_GENERATION.store(generation, Ordering::SeqCst);
++
++    let handle = app_handle.clone();
++    let checker = std::thread::Builder::new()
++        .name("standby-pill".into())
++        .spawn(move || check_standby_pill(&handle, request, generation));
++    if checker.is_err() {
++        crate::standby::pill_answers(app_handle, request, false);
++    }
++}
++
++/// Asks the page until it draws the pill of this show, and says so to standby.
++/// Ends early once something else has shown.
++fn check_standby_pill(app_handle: &AppHandle, request: u64, generation: u64) {
++    let drawn = Arc::new(AtomicBool::new(false));
++    let ended = || {
++        drawn.load(Ordering::SeqCst)
++            || wanted_standby_pill() != Some(request)
++            || OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != generation
++    };
++    for wait in pill_checks() {
++        std::thread::sleep(wait);
++        if ended() {
++            return;
++        }
++        let handle = app_handle.clone();
++        let drawn = Arc::clone(&drawn);
++        let _ = app_handle.run_on_main_thread(move || {
++            ask_for_standby_pill(&handle, request, generation, drawn);
++        });
++    }
++    if !ended() {
++        crate::standby::pill_answers(app_handle, request, false);
++    }
++}
++
++fn ask_for_standby_pill(
++    app_handle: &AppHandle,
++    request: u64,
++    generation: u64,
++    drawn: Arc<AtomicBool>,
++) {
++    let current = move || {
++        wanted_standby_pill() == Some(request)
++            && OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation
++    };
++    let Some(window) = app_handle.get_webview_window("recording_overlay") else {
++        return;
++    };
++    if !current() || !window.is_visible().unwrap_or(false) {
++        return;
++    }
++    let handle = app_handle.clone();
++    let page = window.clone();
++    let _ = window.eval_with_callback(STANDBY_PILL_DRAWN, move |answer| {
++        if !current() || drawn.load(Ordering::SeqCst) {
++            return;
++        }
++        if answer == "true" {
++            drawn.store(true, Ordering::SeqCst);
++            crate::standby::pill_answers(&handle, request, true);
++        } else {
++            // The page may not have been listening yet.
++            let _ = page.emit("show-overlay", STANDBY_STATE);
++        }
++    });
++}
++
+ // Cached "overlay is enabled" flag, kept in sync with overlay_style. Avoids
+ // reading the Tauri store on every audio callback (~24 Hz during recording).
+ // Defaults to false so the audio path doesn't emit until lib.rs::setup
+@@ -928,6 +1126,42 @@ mod tests {
+         assert_eq!(after_notice(true), AfterNotice::ShowRecording);
+     }
+ 
++    #[test]
++    fn the_standby_pill_survives_a_late_hide() {
++        assert_eq!(after_hide(None), AfterHide::Nothing, "as without standby");
++        assert_eq!(after_hide(Some(3)), AfterHide::ShowStandbyPill);
++    }
++
++    #[test]
++    fn the_standby_pill_waits_for_a_dictation_or_a_notice() {
++        for on_screen in [false, true] {
++            assert_eq!(pill_step(Some(3), false, on_screen), PillStep::Show(3));
++            assert_eq!(pill_step(Some(3), true, on_screen), PillStep::Wait);
++        }
++        for covered in [false, true] {
++            assert_eq!(pill_step(None, covered, true), PillStep::Hide);
++            // Never takes down an overlay that is not the pill.
++            assert_eq!(pill_step(None, covered, false), PillStep::Nothing);
++        }
++    }
++
++    #[test]
++    fn the_standby_pill_is_compact_and_off_by_default() {
++        assert_eq!(
++            overlay_dimensions(STANDBY_STATE),
++            overlay_dimensions("recording")
++        );
++        assert_eq!(wanted_standby_pill(), None);
++        assert!(!pill_on_screen());
++    }
++
++    #[test]
++    fn a_page_that_is_still_loading_gets_time_to_draw_the_pill() {
++        let total: Duration = pill_checks().sum();
++        assert!(total >= Duration::from_secs(20) && total < Duration::from_secs(30));
++        assert!(pill_checks().next().unwrap() <= Duration::from_millis(20));
++    }
++
+     #[test]
+     fn a_notice_keeps_the_size_of_its_session() {
+         for (session, live) in [("streaming", true), ("recording", false)] {
+diff --git a/src-tauri/src/standby.rs b/src-tauri/src/standby.rs
+index cc26623d..f5c5e197 100644
+--- a/src-tauri/src/standby.rs
++++ b/src-tauri/src/standby.rs
+@@ -18,15 +18,17 @@ use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
+ use crate::jarvis_exec::{self, ArmDeadline, Beep};
+ use crate::managers::audio::{pad_short_recording, AudioRecordingManager, StandbyCapture};
+ use crate::managers::transcription::TranscriptionManager;
++use crate::overlay;
+ use crate::session;
+ use crate::settings::get_settings;
++use crate::tray::{self, StandbyTray};
+ use crate::utils;
+ use crate::voice_rules_file;
+ use crate::TranscriptionCoordinator;
+ use std::cell::Cell;
+ use std::io::Write;
+ use std::panic::{catch_unwind, AssertUnwindSafe};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc::{self, RecvTimeoutError};
+ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+ use std::time::{Duration, Instant, SystemTime};
+@@ -258,8 +260,113 @@ impl SleepDetector {
+     }
+ }
+ 
++// ---- the indicator
++
++/// Whether the user can see that standby listens.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Shown {
++    /// Asked for; the tray or the overlay has not answered yet.
++    Pending,
++    /// Both show it.
++    Yes,
++    /// It failed to show, or is gone.
++    No,
++}
++
++/// What the tray and the overlay said about the indicator asked for last. Each
++/// shows its part on the main thread and answers when it did or could not;
++/// nobody waits for them. An answer to an earlier request counts for nothing.
++#[derive(Debug, Default)]
++struct Indicator {
++    request: u64,
++    tray: Option<bool>,
++    pill: Option<bool>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Part {
++    Tray,
++    Pill,
++}
++
++impl Indicator {
++    /// A new request, unanswered. Never 0.
++    fn ask(&mut self) -> u64 {
++        self.forget();
++        self.request
++    }
++
++    fn forget(&mut self) {
++        *self = Self {
++            request: self.request + 1,
++            ..Self::default()
++        };
++    }
++
++    fn state(&self) -> Shown {
++        match (self.tray, self.pill) {
++            (Some(false), _) | (_, Some(false)) => Shown::No,
++            (Some(true), Some(true)) => Shown::Yes,
++            _ => Shown::Pending,
++        }
++    }
++
++    /// Notes an answer. Returns whether it changed [`Self::state`].
++    fn answer(&mut self, request: u64, part: Part, shows: bool) -> bool {
++        if request != self.request {
++            return false;
++        }
++        let before = self.state();
++        *match part {
++            Part::Tray => &mut self.tray,
++            Part::Pill => &mut self.pill,
++        } = Some(shows);
++        self.state() != before
++    }
++}
++
++static INDICATOR: Mutex<Indicator> = Mutex::new(Indicator {
++    request: 0,
++    tray: None,
++    pill: None,
++});
++
++fn indicator() -> MutexGuard<'static, Indicator> {
++    INDICATOR.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The tray shows the standby state of `request`, or failed to.
++pub(crate) fn tray_answers(app: &AppHandle, request: u64, shows: bool) {
++    answer(app, request, Part::Tray, shows);
++}
++
++/// The overlay shows the standby pill of `request`, or failed to.
++pub(crate) fn pill_answers(app: &AppHandle, request: u64, shows: bool) {
++    answer(app, request, Part::Pill, shows);
++}
++
++/// Runs on the main thread, so it must not touch [`STANDBY`], whose lock is
++/// held while the microphone opens. The coordinator's thread looks instead:
++/// after every command it lets standby listen, or stop without an indicator.
++fn answer(app: &AppHandle, request: u64, part: Part, shows: bool) {
++    if !indicator().answer(request, part, shows) {
++        return;
++    }
++    if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
++        coordinator.notify_standby_ready();
++    }
++}
++
+ // ---- the state machine
+ 
++/// What the tray's "Standby" item says. Recordings do not change it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Presence {
++    Off,
++    On,
++    Paused,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum StandbyState {
+     Off,
+@@ -287,9 +394,19 @@ pub(crate) enum StandbySound {
+ 
+ /// What the controller needs done. The app implements it; tests fake it.
+ pub(crate) trait StandbyHost {
+-    /// Shows the standby indicator. False when it cannot be shown.
++    /// Asks for the standby indicator. False while it does not show;
++    /// [`Self::indicator`] says whether it still may. Returns at once.
+     fn show_indicator(&mut self) -> bool;
+     fn hide_indicator(&mut self);
++    /// What became of the indicator. When it changes, the controller is
++    /// settled again.
++    fn indicator(&mut self) -> Shown {
++        Shown::Yes
++    }
++    /// Standby was turned on, off, paused or resumed.
++    fn presence(&mut self, presence: Presence) {
++        let _ = presence;
++    }
+     /// Opens the microphone for standby. False when that fails.
+     fn start_listening(&mut self) -> bool;
+     /// Standby no longer listens: whatever it still has queued is void. Called
+@@ -325,10 +442,15 @@ pub(crate) struct StandbyController {
+     pauses: PauseSet,
+     owner: Option<Owner>,
+     listening: bool,
++    /// The indicator was asked for and does not show yet, so the microphone
++    /// is still closed. Holds whether to play the on tone once it opens.
++    waiting: Option<bool>,
+     /// It has the model and the stream, also while a recording uses them.
+     holds: bool,
+     /// The last state logged.
+     logged: StandbyState,
++    /// The last presence the host was told.
++    told: Option<Presence>,
+ }
+ 
+ impl StandbyController {
+@@ -338,8 +460,18 @@ impl StandbyController {
+             pauses: PauseSet::default(),
+             owner: None,
+             listening: false,
++            waiting: None,
+             holds: false,
+             logged: StandbyState::Off,
++            told: None,
++        }
++    }
++
++    fn presence(&self) -> Presence {
++        match (self.on, self.pauses.is_empty()) {
++            (false, _) => Presence::Off,
++            (true, true) => Presence::On,
++            (true, false) => Presence::Paused,
+         }
+     }
+ 
+@@ -451,8 +583,25 @@ impl StandbyController {
+         self.settle(host, true);
+     }
+ 
+-    /// Runs `change` with standby's microphone closed, then listens again. If
+-    /// a recording has the microphone, `change` deals with that itself.
++    /// The tray item: pauses standby, or ends the pause.
++    pub(crate) fn toggle(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        if self.pauses.is_empty() {
++            self.pause(PauseReason::Tray, host);
++        } else {
++            self.resume(host);
++        }
++    }
++
++    /// Stops listening if the indicator is gone.
++    pub(crate) fn check_indicator(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        if self.listening {
++            self.settle(host, false);
++        }
++    }
++
++    /// Runs `change` with standby's microphone closed, then listens again (as
++    /// soon as the indicator is back). If a recording has the microphone,
++    /// `change` deals with that itself.
+     fn around_microphone_change<T>(
+         &mut self,
+         host: &mut (impl StandbyHost + ?Sized),
+@@ -478,17 +627,35 @@ impl StandbyController {
+         if self.apply(host, announce) {
+             host.play(StandbySound::Off);
+         }
+-        self.log_state(host);
++        self.tell(host);
+     }
+ 
+     fn settle_after_error(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         self.apply(host, true);
++        self.tell(host);
++    }
++
++    fn tell(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        let presence = self.presence();
++        if self.told != Some(presence) {
++            self.told = Some(presence);
++            host.presence(presence);
++        }
+         self.log_state(host);
+     }
+ 
+     /// Returns whether the microphone failed to open.
+     fn apply(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) -> bool {
+         let wanted = self.state() == StandbyState::Standby;
++        if !wanted && self.waiting.take().is_some() {
++            host.hide_indicator();
++        }
++        if self.listening && wanted && host.indicator() == Shown::No {
++            host.stop_listening();
++            self.listening = false;
++            self.lose_indicator(host);
++            return false;
++        }
+         if self.listening && !wanted {
+             host.stop_listening();
+             self.listening = false;
+@@ -502,11 +669,19 @@ impl StandbyController {
+         if wanted == self.listening {
+             return false;
+         }
++        // Never listen without a visible sign.
++        let waited = self.waiting.take();
++        let announce = announce || waited == Some(true);
+         if !host.show_indicator() {
+-            // Never listen without a visible sign.
+-            self.on = false;
+-            self.release_unless_active(host);
+-            host.log("refused reason=no_indicator");
++            if host.indicator() == Shown::Pending {
++                self.waiting = Some(announce);
++            } else if waited.is_some() {
++                self.lose_indicator(host);
++            } else {
++                self.on = false;
++                self.release_unless_active(host);
++                host.log("refused reason=no_indicator");
++            }
+             return false;
+         }
+         if !host.start_listening() {
+@@ -527,6 +702,16 @@ impl StandbyController {
+         false
+     }
+ 
++    /// The indicator did not come up, or is gone: standby goes off, and the
++    /// tone says so because nothing on the screen can.
++    fn lose_indicator(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        self.on = false;
++        self.release_unless_active(host);
++        host.hide_indicator();
++        host.log("refused reason=no_indicator");
++        host.play(StandbySound::Off);
++    }
++
+     /// Gives up the microphone and the model once standby is paused or off. A
+     /// recording alone changes nothing: standby wants both right after it.
+     fn release_unless_active(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+@@ -541,7 +726,7 @@ impl StandbyController {
+     /// their own lines.
+     fn log_state(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         let state = self.state();
+-        if state == self.logged {
++        if state == self.logged || self.waiting.is_some() {
+             return;
+         }
+         match state {
+@@ -603,6 +788,16 @@ impl Slot {
+         }
+     }
+ 
++    /// Pauses or resumes. False if nothing runs.
++    fn toggle(&self) -> bool {
++        let mut runs = false;
++        self.with(|controller, host| {
++            runs = true;
++            controller.toggle(host);
++        });
++        runs
++    }
++
+     fn around_microphone_change<T>(&self, change: impl FnOnce() -> T) -> T {
+         let mut slot = self.lock();
+         match slot.as_mut() {
+@@ -1019,6 +1214,8 @@ trait WorkerHost {
+     fn now(&self) -> Instant;
+     /// The `standby_enabled` setting.
+     fn enabled(&self) -> bool;
++    /// Makes sure the indicator is still there.
++    fn check_indicator(&mut self) {}
+     /// The `jarvis_enabled` setting.
+     fn jarvis_on(&self) -> bool;
+     fn config(&self) -> Arc<Config>;
+@@ -1089,6 +1286,7 @@ impl Worker {
+     fn tick(&mut self, host: &mut impl WorkerHost) -> bool {
+         self.stats
+             .log_if_due(host.now(), |code, numbers| host.log(code, numbers));
++        host.check_indicator();
+         host.enabled()
+     }
+ 
+@@ -1209,9 +1407,32 @@ struct AppHost {
+     /// The id of the capture that listens now; 0: none.
+     current: Arc<AtomicU64>,
+     last_id: u64,
++    /// The request for the indicator, while it should show.
++    shows: Option<u64>,
++    presence: Presence,
+ }
+ 
+ impl AppHost {
++    /// Records what the tray and the overlay should show, and has another
++    /// thread see to it. This one holds standby's lock, which the main thread
++    /// may be waiting for, so it must not wait for the main thread. It may
++    /// also be the main thread, which must not wait for the managers the tray
++    /// menu asks.
++    fn post_indicator(&self) {
++        tray::want_standby(&self.app, tray_state(self.shows, self.presence));
++        overlay::want_standby_pill(self.shows);
++        let app = self.app.clone();
++        let spawned = std::thread::Builder::new()
++            .name("standby-indicator".into())
++            .spawn(move || {
++                tray::sync_tray(&app);
++                overlay::sync_standby_pill(&app);
++            });
++        if let (Err(_), Some(request)) = (spawned, self.shows) {
++            tray_answers(&self.app, request, false);
++        }
++    }
++
+     fn recorder(&self) -> Arc<AudioRecordingManager> {
+         Arc::clone(&self.app.state::<Arc<AudioRecordingManager>>())
+     }
+@@ -1222,13 +1443,33 @@ impl AppHost {
+ }
+ 
+ impl StandbyHost for AppHost {
+-    /// There is no indicator yet, so standby refuses to start. Batch 2c: the
+-    /// overlay pill and the tray state.
+     fn show_indicator(&mut self) -> bool {
+-        false
++        if self.shows.is_none() {
++            self.shows = Some(indicator().ask());
++            self.post_indicator();
++        }
++        self.indicator() == Shown::Yes
+     }
+ 
+-    fn hide_indicator(&mut self) {}
++    fn hide_indicator(&mut self) {
++        if self.shows.take().is_some() {
++            indicator().forget();
++            self.post_indicator();
++        }
++    }
++
++    fn indicator(&mut self) -> Shown {
++        let state = indicator().state();
++        if state == Shown::Yes && !overlay::has_window(&self.app) {
++            return Shown::No;
++        }
++        state
++    }
++
++    fn presence(&mut self, presence: Presence) {
++        self.presence = presence;
++        self.post_indicator();
++    }
+ 
+     fn start_listening(&mut self) -> bool {
+         let config = voice_rules_file::config(&self.app);
+@@ -1296,6 +1537,16 @@ impl StandbyHost for AppHost {
+     }
+ }
+ 
++/// The tray's standby state, while `shows` is the indicator's request.
++fn tray_state(shows: Option<u64>, presence: Presence) -> StandbyTray {
++    match (shows, presence) {
++        (Some(request), _) => StandbyTray::Listening(request),
++        (None, Presence::On) => StandbyTray::On,
++        (None, Presence::Paused) => StandbyTray::Paused,
++        (None, Presence::Off) => StandbyTray::Off,
++    }
++}
++
+ /// The real [`WorkerHost`].
+ struct AppWorker {
+     app: AppHandle,
+@@ -1326,6 +1577,12 @@ impl WorkerHost for AppWorker {
+         is_enabled(&self.app)
+     }
+ 
++    fn check_indicator(&mut self) {
++        STANDBY.with_run(self.run, |controller, host| {
++            controller.check_indicator(host)
++        });
++    }
++
+     fn jarvis_on(&self) -> bool {
+         get_settings(&self.app).jarvis_enabled
+     }
+@@ -1409,6 +1666,9 @@ fn is_enabled(app: &AppHandle) -> bool {
+     get_settings(app).standby_enabled
+ }
+ 
++/// [`start`] asked for standby, and [`ready`] has not run yet.
++static STARTING: AtomicBool = AtomicBool::new(false);
++
+ /// Turns standby on, if the setting says so: loads the model, then has the
+ /// coordinator call [`ready`]. Returns at once.
+ pub(crate) fn start(app: &AppHandle) {
+@@ -1424,6 +1684,7 @@ pub(crate) fn start(app: &AppHandle) {
+                 model.initiate_model_load(true);
+                 model.wait_for_model_load();
+             }
++            STARTING.store(true, Ordering::SeqCst);
+             if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                 coordinator.notify_standby_ready();
+             }
+@@ -1433,10 +1694,14 @@ pub(crate) fn start(app: &AppHandle) {
+     }
+ }
+ 
+-/// Starts the worker and turns the controller on. On the coordinator's thread;
+-/// `busy`: something is recording or processing, so standby waits for its end.
++/// Starts the worker and turns the controller on, if [`start`] asked for it
++/// (the other caller is [`answer`]). On the coordinator's thread; `busy`:
++/// something is recording or processing, so standby waits for its end.
+ pub(crate) fn ready(app: &AppHandle, busy: bool) {
+     static RUNS: AtomicU64 = AtomicU64::new(0);
++    if !STARTING.swap(false, Ordering::SeqCst) {
++        return;
++    }
+     let mut slot = STANDBY.lock();
+     if slot.is_some() || !is_enabled(app) {
+         return;
+@@ -1462,6 +1727,8 @@ pub(crate) fn ready(app: &AppHandle, busy: bool) {
+         captures,
+         current,
+         last_id: 0,
++        shows: None,
++        presence: Presence::Off,
+     };
+     let mut controller = StandbyController::new();
+     if busy {
+@@ -1500,19 +1767,28 @@ pub(crate) fn stop() {
+     STANDBY.with(|controller, host| controller.disable(host));
+ }
+ 
+-/// The user pauses standby, from the tray.
+-pub(crate) fn pause() {
+-    STANDBY.with(|controller, host| controller.pause(PauseReason::Tray, host));
+-}
+-
+-/// The user resumes standby, after a pause from the tray or by voice.
+-pub(crate) fn resume() {
+-    STANDBY.with(|controller, host| controller.resume(host));
++/// The tray's "Standby" item was clicked: pauses standby, or resumes it after
++/// a pause from the tray or by voice. If standby is off because it could not
++/// start or had to stop, tries again. Returns at once: the main thread calls.
++pub(crate) fn tray_clicked(app: &AppHandle) {
++    let app = app.clone();
++    let spawned = std::thread::Builder::new()
++        .name("standby-tray".into())
++        .spawn(move || {
++            if !STANDBY.toggle() {
++                start(&app);
++            }
++            // The click flipped the item's check mark, whatever came of it.
++            tray::rebuild_tray_menu(&app);
++        });
++    if spawned.is_err() {
++        standby_log("tray_thread_failed", &[]);
++    }
+ }
+ 
+ /// Runs `change`, which reopens the microphone or refuses while it is in use,
+-/// with standby's microphone closed. Standby is back when this returns. Not
+-/// while the caller holds one of the recorder's locks.
++/// with standby's microphone closed. Standby is back as soon as its indicator
++/// is. Not while the caller holds one of the recorder's locks.
+ pub(crate) fn around_microphone_change<T>(change: impl FnOnce() -> T) -> T {
+     STANDBY.around_microphone_change(change)
+ }
+@@ -1536,6 +1812,11 @@ mod tests {
+         lost: bool,
+         /// A recording has the microphone.
+         taken: bool,
++        /// The tray and the overlay have not answered yet.
++        pending: bool,
++        /// The indicator went away after it showed.
++        vanished: bool,
++        told: Vec<Presence>,
+         released: Vec<bool>,
+         calls: Vec<&'static str>,
+         sounds: Vec<StandbySound>,
+@@ -1545,9 +1826,21 @@ mod tests {
+     impl StandbyHost for FakeHost {
+         fn show_indicator(&mut self) -> bool {
+             self.calls.push("show");
+-            self.shown = !self.no_indicator;
++            self.shown = !self.no_indicator && !self.pending;
+             self.shown
+         }
++        fn indicator(&mut self) -> Shown {
++            if self.no_indicator || self.vanished {
++                Shown::No
++            } else if self.pending {
++                Shown::Pending
++            } else {
++                Shown::Yes
++            }
++        }
++        fn presence(&mut self, presence: Presence) {
++            self.told.push(presence);
++        }
+         fn hide_indicator(&mut self) {
+             assert!(!self.open, "hidden while the microphone is open");
+             self.calls.push("hide");
+@@ -1647,6 +1940,243 @@ mod tests {
+         assert_eq!(host.log, ["refused reason=no_indicator"]);
+     }
+ 
++    // ---- the indicator
++
++    #[test]
++    fn the_microphone_waits_until_the_indicator_shows() {
++        let mut host = FakeHost {
++            pending: true,
++            ..FakeHost::default()
++        };
++        let mut c = StandbyController::new();
++        c.enable(&mut host, true);
++        c.coordinator_idle(&mut host);
++        assert_eq!(host.calls, ["show", "show"], "asked, not opened");
++        assert!(host.sounds.is_empty() && host.log.is_empty());
++        host.pending = false;
++        c.coordinator_idle(&mut host);
++        assert!(host.open && host.shown);
++        assert_eq!(host.sounds(), [StandbySound::On], "only now");
++        assert_eq!(host.log, ["state=standby"]);
++
++        // After a dictation it waits again, and comes back without a tone.
++        c.recording_started(Owner::Recording, &mut host);
++        host.pending = true;
++        c.coordinator_idle(&mut host);
++        assert!(!host.open);
++        host.pending = false;
++        c.coordinator_idle(&mut host);
++        assert!(host.open && host.sounds.is_empty());
++    }
++
++    #[test]
++    fn an_indicator_that_fails_to_come_up_turns_standby_off_with_the_tone() {
++        let mut host = FakeHost {
++            pending: true,
++            ..FakeHost::default()
++        };
++        let mut c = StandbyController::new();
++        c.enable(&mut host, true);
++        host.no_indicator = true;
++        c.coordinator_idle(&mut host);
++        assert_eq!(c.state(), StandbyState::Off);
++        assert_eq!(host.calls, ["show", "show", "hide"], "never opened");
++        assert_eq!(host.sounds(), [StandbySound::Off]);
++        assert_eq!(host.log, ["refused reason=no_indicator"]);
++        assert_eq!(host.told, [Presence::On, Presence::Off]);
++    }
++
++    #[test]
++    fn a_lost_indicator_stops_the_listening() {
++        type Look = fn(&mut StandbyController, &mut FakeHost);
++        let looks: [Look; 2] = [
++            |c, host| c.coordinator_idle(host),
++            |c, host| c.check_indicator(host),
++        ];
++        for look in looks {
++            let (mut c, mut host) = listening();
++            look(&mut c, &mut host);
++            assert!(host.open && host.calls.is_empty(), "nothing is wrong");
++            host.vanished = true;
++            look(&mut c, &mut host);
++            assert_eq!(c.state(), StandbyState::Off);
++            assert_eq!(host.calls, ["close", "hide"]);
++            assert_eq!(host.released, [true]);
++            assert_eq!(host.sounds(), [StandbySound::Off]);
++            assert_eq!(host.log, ["refused reason=no_indicator", "state=off"]);
++            c.coordinator_idle(&mut host);
++            c.resume(&mut host);
++            assert!(!host.open, "it stays off");
++        }
++    }
++
++    #[test]
++    fn an_indicator_nobody_needs_any_more_is_taken_back() {
++        let acts: [fn(&mut StandbyController, &mut FakeHost); 3] = [
++            |c, host| c.recording_started(Owner::Session, host),
++            |c, host| c.pause(Tray, host),
++            |c, host| c.disable(host),
++        ];
++        for act in acts {
++            let mut host = FakeHost {
++                pending: true,
++                ..FakeHost::default()
++            };
++            let mut c = StandbyController::new();
++            c.enable(&mut host, true);
++            act(&mut c, &mut host);
++            assert_eq!(host.calls, ["show", "hide"]);
++            assert!(host.sounds.is_empty(), "it never listened");
++        }
++    }
++
++    #[test]
++    fn the_tray_item_pauses_and_resumes() {
++        let (mut c, mut host) = listening();
++        c.toggle(&mut host);
++        assert_eq!(c.state(), paused(&[Tray]));
++        assert_eq!(host.sounds(), [StandbySound::Off]);
++        c.toggle(&mut host);
++        assert_eq!(c.state(), StandbyState::Standby);
++        assert_eq!(host.sounds(), [StandbySound::On]);
++        // Also after "Jarvis, stop listening".
++        c.pause(Voice, &mut host);
++        c.toggle(&mut host);
++        assert_eq!(c.state(), StandbyState::Standby);
++        assert_eq!(
++            host.told,
++            [
++                Presence::Paused,
++                Presence::On,
++                Presence::Paused,
++                Presence::On
++            ]
++        );
++        // During a dictation it shows at once and counts when that ends.
++        c.recording_started(Owner::Recording, &mut host);
++        host.told.clear();
++        c.toggle(&mut host);
++        assert_eq!(host.told, [Presence::Paused]);
++        c.coordinator_idle(&mut host);
++        assert!(!host.open);
++
++        assert!(!Slot(Mutex::new(None)).toggle(), "nothing runs");
++    }
++
++    #[test]
++    fn the_tray_says_what_standby_does() {
++        let request = Some(4);
++        for presence in [Presence::Off, Presence::On, Presence::Paused] {
++            assert_eq!(tray_state(request, presence), StandbyTray::Listening(4));
++        }
++        assert_eq!(tray_state(None, Presence::Off), StandbyTray::Off);
++        assert_eq!(tray_state(None, Presence::On), StandbyTray::On);
++        assert_eq!(tray_state(None, Presence::Paused), StandbyTray::Paused);
++    }
++
++    #[test]
++    fn the_indicator_shows_once_the_tray_and_the_pill_do() {
++        let mut i = Indicator::default();
++        let first = i.ask();
++        assert_ne!(first, 0, "0 means no request");
++        assert_eq!(i.state(), Shown::Pending);
++        assert!(!i.answer(first, Part::Tray, true), "still pending");
++        assert!(i.answer(first, Part::Pill, true));
++        assert_eq!(i.state(), Shown::Yes);
++        assert!(!i.answer(first, Part::Pill, true), "nothing new");
++        // Either one can fail, also later.
++        assert!(i.answer(first, Part::Tray, false));
++        assert_eq!(i.state(), Shown::No);
++
++        // An answer to an earlier request says nothing about this one.
++        let second = i.ask();
++        assert!(!i.answer(first, Part::Tray, true));
++        assert!(!i.answer(first, Part::Pill, true));
++        assert_eq!(i.state(), Shown::Pending);
++        assert!(i.answer(second, Part::Pill, false), "one is enough");
++        assert_eq!(i.state(), Shown::No);
++        i.forget();
++        assert!(!i.answer(second, Part::Tray, true));
++        assert_eq!(i.state(), Shown::Pending);
++    }
++
++    /// Posts its requests like [`AppHost`], to a main thread the test plays.
++    struct PostingHost {
++        main_thread: mpsc::Sender<u64>,
++        indicator: Arc<Mutex<Indicator>>,
++        shows: bool,
++        open: Arc<AtomicBool>,
++    }
++
++    impl StandbyHost for PostingHost {
++        fn show_indicator(&mut self) -> bool {
++            if !self.shows {
++                self.shows = true;
++                let request = self.indicator.lock().unwrap().ask();
++                self.main_thread.send(request).unwrap();
++            }
++            self.indicator() == Shown::Yes
++        }
++        fn indicator(&mut self) -> Shown {
++            self.indicator.lock().unwrap().state()
++        }
++        fn hide_indicator(&mut self) {
++            self.shows = false;
++            self.indicator.lock().unwrap().forget();
++        }
++        fn start_listening(&mut self) -> bool {
++            self.open.store(true, Ordering::SeqCst);
++            true
++        }
++        fn stop_listening(&mut self) {
++            self.open.store(false, Ordering::SeqCst);
++        }
++        fn play(&mut self, _: StandbySound) {}
++        fn log(&mut self, _: &'static str) {}
++    }
++
++    #[test]
++    fn showing_the_indicator_never_waits_for_the_main_thread() {
++        let (main_thread, requests) = mpsc::channel();
++        let indicator = Arc::new(Mutex::new(Indicator::default()));
++        let open = Arc::new(AtomicBool::new(false));
++        let slot = Arc::new(Slot(Mutex::new(Some(Running {
++            run: 1,
++            controller: StandbyController::new(),
++            host: Box::new(PostingHost {
++                main_thread,
++                indicator: Arc::clone(&indicator),
++                shows: false,
++                open: Arc::clone(&open),
++            }),
++        }))));
++        // This main thread gets to a request only once standby's lock is free,
++        // so waiting for it with the lock held would never end.
++        let (answered, answers) = mpsc::channel();
++        let its_slot = Arc::clone(&slot);
++        let its_indicator = Arc::clone(&indicator);
++        std::thread::spawn(move || {
++            for request in requests {
++                drop(its_slot.lock());
++                let mut indicator = its_indicator.lock().unwrap();
++                indicator.answer(request, Part::Tray, true);
++                indicator.answer(request, Part::Pill, true);
++                answered.send(()).unwrap();
++            }
++        });
++        let its_slot = Arc::clone(&slot);
++        let (returned, returns) = mpsc::channel();
++        std::thread::spawn(move || {
++            its_slot.with(|c, host| c.enable(host, true));
++            returned.send(()).unwrap();
++        });
++        let soon = Duration::from_secs(10);
++        returns.recv_timeout(soon).expect("it waited");
++        answers.recv_timeout(soon).expect("no answer");
++        slot.with(|c, host| c.coordinator_idle(host));
++        assert!(open.load(Ordering::SeqCst), "listens once it shows");
++    }
++
+     #[test]
+     fn a_recording_takes_over_and_standby_returns_at_idle() {
+         for (owner, state) in [
+diff --git a/src-tauri/src/tray.rs b/src-tauri/src/tray.rs
+index b2b2ccbf..6a0cf784 100644
+--- a/src-tauri/src/tray.rs
++++ b/src-tauri/src/tray.rs
+@@ -42,13 +42,75 @@ pub enum TrayIconState {
+     Idle,
+     Recording,
+     Transcribing,
++    /// handy-voice: standby listens for "Hey Jarvis". Only ever shown, never
++    /// set: see [`StandbyTray`].
++    Standby,
+ }
+ 
+ impl TrayIconState {
+     /// Recording and Transcribing share the same menu ("Cancel" instead of the
+     /// model submenu), so only the idle/busy distinction matters for the menu.
++    /// Standby is not busy: nobody is dictating.
+     fn is_busy(self) -> bool {
+-        self != TrayIconState::Idle
++        matches!(self, TrayIconState::Recording | TrayIconState::Transcribing)
++    }
++}
++
++/// handy-voice: standby, as the tray shows it. Kept apart from the recording
++/// state, so a dictation that sets the tray to Idle late can't hide it.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum StandbyTray {
++    #[default]
++    Off,
++    /// On, but a recording has the microphone.
++    On,
++    Paused,
++    /// Listening, or about to: [`crate::standby`] waits for the tray's answer
++    /// to this request.
++    Listening(u64),
++}
++
++impl StandbyTray {
++    /// What the icon shows. Standby listens only while nothing records, so
++    /// then it's the one to show.
++    fn icon_state(self, recording: TrayIconState) -> TrayIconState {
++        match self {
++            StandbyTray::Listening(_) => TrayIconState::Standby,
++            _ => recording,
++        }
++    }
++
++    /// The menu's part of it; `None` (no item) unless `standby_enabled`.
++    fn menu(self, enabled: bool) -> Option<StandbyMenu> {
++        enabled.then_some(match self {
++            StandbyTray::Off => StandbyMenu::Off,
++            StandbyTray::On => StandbyMenu::On,
++            StandbyTray::Paused => StandbyMenu::Paused,
++            StandbyTray::Listening(_) => StandbyMenu::Listening,
++        })
++    }
++}
++
++/// The "Standby" item and the standby part of the tooltip.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum StandbyMenu {
++    Off,
++    On,
++    Paused,
++    Listening,
++}
++
++impl StandbyMenu {
++    fn checked(self) -> bool {
++        matches!(self, StandbyMenu::On | StandbyMenu::Listening)
++    }
++
++    fn tooltip(self, strings: &crate::tray_i18n::TrayStrings) -> Option<&str> {
++        match self {
++            StandbyMenu::Listening => Some(&strings.standby_listening),
++            StandbyMenu::Paused => Some(&strings.standby_paused),
++            StandbyMenu::Off | StandbyMenu::On => None,
++        }
+     }
+ }
+ 
+@@ -72,6 +134,8 @@ struct MenuInputs {
+     update_checks_enabled: bool,
+     /// The language submenu, when the selected model has languages to pick.
+     language: Option<LanguageMenu>,
++    /// The "Standby" item, when the setting is on.
++    standby: Option<StandbyMenu>,
+ }
+ 
+ /// What the language submenu shows: `(code, name)` entries, with codes as
+@@ -100,6 +164,10 @@ struct TrayDesired {
+ struct TrayInner {
+     /// Intent set by [`set_tray_state`].
+     icon_state: TrayIconState,
++    /// Intent set by [`want_standby`].
++    standby: StandbyTray,
++    /// The standby state `desired` was computed from.
++    desired_standby: StandbyTray,
+     /// Latest computed snapshot, waiting to be (or just) applied.
+     desired: Option<TrayDesired>,
+     /// Icon the native tray currently shows. Only updated when `set_icon`
+@@ -127,6 +195,8 @@ impl TrayState {
+     pub fn new() -> Self {
+         Self(Mutex::new(TrayInner {
+             icon_state: TrayIconState::Idle,
++            standby: StandbyTray::Off,
++            desired_standby: StandbyTray::Off,
+             desired: None,
+             applied_icon: None,
+             applied_menu: None,
+@@ -224,15 +294,23 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState, badge: bool) -> &'st
+     match (theme, state) {
+         // Dark theme uses light icons
+         (AppTheme::Dark, TrayIconState::Idle) => "resources/tray_idle.png",
+-        (AppTheme::Dark, TrayIconState::Recording) => "resources/tray_recording.png",
++        // Standby has no icons of its own yet and uses the recording ones: the
++        // microphone is open. The tooltip tells them apart.
++        (AppTheme::Dark, TrayIconState::Recording | TrayIconState::Standby) => {
++            "resources/tray_recording.png"
++        }
+         (AppTheme::Dark, TrayIconState::Transcribing) => "resources/tray_transcribing.png",
+         // Light theme uses dark icons
+         (AppTheme::Light, TrayIconState::Idle) => "resources/tray_idle_dark.png",
+-        (AppTheme::Light, TrayIconState::Recording) => "resources/tray_recording_dark.png",
++        (AppTheme::Light, TrayIconState::Recording | TrayIconState::Standby) => {
++            "resources/tray_recording_dark.png"
++        }
+         (AppTheme::Light, TrayIconState::Transcribing) => "resources/tray_transcribing_dark.png",
+         // Colored theme uses pink icons (for Linux)
+         (AppTheme::Colored, TrayIconState::Idle) => "resources/handy.png",
+-        (AppTheme::Colored, TrayIconState::Recording) => "resources/recording.png",
++        (AppTheme::Colored, TrayIconState::Recording | TrayIconState::Standby) => {
++            "resources/recording.png"
++        }
+         (AppTheme::Colored, TrayIconState::Transcribing) => "resources/transcribing.png",
+     }
+ }
+@@ -249,6 +327,14 @@ pub fn dictation_in_progress(app: &AppHandle) -> bool {
+         .is_some_and(|state| state.lock().icon_state.is_busy())
+ }
+ 
++/// handy-voice: records what standby shows, for the [`sync_tray`] that must
++/// follow. Only that is done here, so it never waits for anything.
++pub fn want_standby(app: &AppHandle, standby: StandbyTray) {
++    if let Some(state) = app.try_state::<TrayState>() {
++        state.lock().standby = standby;
++    }
++}
++
+ /// Re-syncs the tray after something other than the recording state changed
+ /// (theme, Secure Input warning, notices). The recording state itself is
+ /// preserved.
+@@ -286,11 +372,11 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
+ 
+     // Record intent and claim a sequence number in one critical section, so
+     // sequence order == the order in which state changes were requested.
+-    let (seq, icon_state) = {
++    let (seq, icon_state, standby) = {
+         let mut inner = state.lock();
+         update(&mut inner);
+         inner.next_seq += 1;
+-        (inner.next_seq, inner.icon_state)
++        (inner.next_seq, inner.icon_state, inner.standby)
+     };
+ 
+     // Tray not built yet (early secure-input monitor callbacks). The intent
+@@ -299,7 +385,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
+         return;
+     }
+ 
+-    let desired = compute_desired(app, icon_state);
++    let desired = compute_desired(app, icon_state, standby);
+ 
+     // Decode the icon off the main thread, once per path, outside the lock.
+     let needs_icon = !state.lock().icons.contains_key(desired.icon_path);
+@@ -333,6 +419,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
+             return;
+         }
+         inner.desired = Some(desired);
++        inner.desired_standby = standby;
+         inner.desired_seq = seq;
+         // If an apply is already pending it will read the snapshot we just
+         // stored; otherwise schedule one.
+@@ -346,7 +433,8 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
+     }
+ }
+ 
+-fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
++fn compute_desired(app: &AppHandle, recording: TrayIconState, standby: StandbyTray) -> TrayDesired {
++    let icon_state = standby.icon_state(recording);
+     let settings = settings::get_settings(app);
+     let theme = get_current_theme(app);
+     let secure_input = crate::secure_input::tray_warning_active(app);
+@@ -394,6 +482,7 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
+             locale: settings.app_language,
+             update_checks_enabled: settings.update_checks_enabled,
+             language,
++            standby: standby.menu(settings.standby_enabled),
+         },
+     }
+ }
+@@ -516,11 +605,25 @@ fn post_apply(app: &AppHandle) {
+         // any, doesn't wait forever for an apply that will never run.
+         error!("Failed to dispatch tray update to the main thread: {err}");
+         if let Some(state) = app.try_state::<TrayState>() {
+-            state.lock().pending = false;
++            let standby = {
++                let mut inner = state.lock();
++                inner.pending = false;
++                inner.desired_standby
++            };
++            answer_standby(app, standby, false);
+         }
+     }
+ }
+ 
++/// handy-voice: tells standby whether the tray now shows that it listens;
++/// without that it must not listen. A hidden tray can't show anything (and
++/// Windows refuses to change its icon), so there the overlay has to do.
++fn answer_standby(app: &AppHandle, standby: StandbyTray, applied: bool) {
++    if let StandbyTray::Listening(request) = standby {
++        crate::standby::tray_answers(app, request, applied || !tray_enabled_for(app));
++    }
++}
++
+ /// The single writer to the native tray. Runs on the main thread.
+ fn apply_on_main(app: &AppHandle) {
+     let Some(state) = app.try_state::<TrayState>() else {
+@@ -531,20 +634,23 @@ fn apply_on_main(app: &AppHandle) {
+     };
+ 
+     let started = Instant::now();
+-    let (desired, icon, icon_changed, menu_changed) = {
++    let (desired, standby, icon, icon_changed, menu_changed) = {
+         let mut inner = state.lock();
+         inner.pending = false;
+         let Some(desired) = inner.desired.clone() else {
+             return;
+         };
++        let standby = inner.desired_standby;
+         let icon_changed = inner.applied_icon != Some(desired.icon_path);
+         let menu_changed = inner.applied_menu.as_ref() != Some(&desired.menu);
+         if !icon_changed && !menu_changed {
+             trace!("tray apply: nothing changed");
++            drop(inner);
++            answer_standby(app, standby, true);
+             return;
+         }
+         let icon = inner.icons.get(desired.icon_path).cloned();
+-        (desired, icon, icon_changed, menu_changed)
++        (desired, standby, icon, icon_changed, menu_changed)
+     };
+ 
+     // Each part is recorded as applied only if its native call succeeded, so a
+@@ -591,6 +697,11 @@ fn apply_on_main(app: &AppHandle) {
+             inner.applied_menu = Some(desired.menu.clone());
+         }
+     }
++    answer_standby(
++        app,
++        standby,
++        icon_ok == icon_changed && menu_ok == menu_changed,
++    );
+ 
+     debug!(
+         "tray apply: icon={} menu={} busy={} took={:?}",
+@@ -783,6 +894,23 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
+     }
+     if position > 2 {
+         menu.insert(&separator()?, position)?;
++        position += 1;
++    }
++
++    if let Some(standby) = inputs.standby {
++        let item = CheckMenuItem::with_id(
++            app,
++            "standby",
++            &strings.standby,
++            true,
++            standby.checked(),
++            None::<&str>,
++        )?;
++        menu.insert(&item, position)?;
++        menu.insert(&separator()?, position + 1)?;
++        if let Some(text) = standby.tooltip(&strings) {
++            tooltip = format!("{tooltip} — {text}");
++        }
+     }
+ 
+     Ok((menu, tooltip))
+@@ -934,7 +1062,7 @@ mod startup_tests {
+ mod tests {
+     use super::{
+         get_icon_path, language_menu, last_transcript_text, load_tray_icon, AppTheme, MenuInputs,
+-        TrayDesired, TrayIconState,
++        StandbyMenu, StandbyTray, TrayDesired, TrayIconState,
+     };
+     use crate::managers::history::HistoryEntry;
+     use crate::managers::model::{ModelInfo, ModelSource};
+@@ -1059,6 +1187,7 @@ mod tests {
+             locale: "en".to_string(),
+             update_checks_enabled: true,
+             language: None,
++            standby: None,
+         }
+     }
+ 
+@@ -1119,6 +1248,82 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn standby_is_not_busy() {
++        // Busy holds back file transcriptions and offers "Cancel".
++        assert!(!TrayIconState::Standby.is_busy());
++        assert!(!TrayIconState::Idle.is_busy());
++        assert!(TrayIconState::Recording.is_busy());
++        assert!(TrayIconState::Transcribing.is_busy());
++    }
++
++    #[test]
++    fn only_listening_standby_changes_the_icon() {
++        use TrayIconState::*;
++        for recording in [Idle, Recording, Transcribing] {
++            for standby in [StandbyTray::Off, StandbyTray::On, StandbyTray::Paused] {
++                assert_eq!(standby.icon_state(recording), recording);
++            }
++            // Also when a late dictation says Idle, or has not said it yet.
++            assert_eq!(StandbyTray::Listening(1).icon_state(recording), Standby);
++        }
++    }
++
++    #[test]
++    fn standby_looks_unlike_idle_and_its_icons_exist() {
++        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
++        for theme in [AppTheme::Dark, AppTheme::Light, AppTheme::Colored] {
++            let standby = get_icon_path(theme.clone(), TrayIconState::Standby, false);
++            assert!(root.join(standby).is_file(), "{standby} is missing");
++            for badge in [false, true] {
++                let idle = get_icon_path(theme.clone(), TrayIconState::Idle, badge);
++                assert_ne!(standby, idle);
++                // A notice never hides that the microphone is open.
++                assert_eq!(
++                    get_icon_path(theme.clone(), TrayIconState::Standby, badge),
++                    standby
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn the_standby_item_exists_only_when_the_setting_is_on() {
++        for (standby, menu, checked) in [
++            (StandbyTray::Off, StandbyMenu::Off, false),
++            (StandbyTray::On, StandbyMenu::On, true),
++            (StandbyTray::Paused, StandbyMenu::Paused, false),
++            (StandbyTray::Listening(7), StandbyMenu::Listening, true),
++        ] {
++            assert_eq!(standby.menu(false), None);
++            assert_eq!(standby.menu(true), Some(menu));
++            assert_eq!(menu.checked(), checked, "{menu:?}");
++        }
++        // A new request alone is no reason to rebuild the menu.
++        assert_eq!(
++            StandbyTray::Listening(1).menu(true),
++            StandbyTray::Listening(2).menu(true)
++        );
++    }
++
++    #[test]
++    fn every_language_has_the_standby_strings() {
++        for (language, strings) in crate::tray_i18n::TRANSLATIONS.iter() {
++            assert!(!strings.standby.is_empty(), "{language}");
++            let listening = StandbyMenu::Listening.tooltip(strings).unwrap();
++            assert!(listening.contains("Hey Jarvis"), "{language}");
++            let paused = StandbyMenu::Paused.tooltip(strings).unwrap();
++            assert!(!paused.is_empty() && paused != listening, "{language}");
++            // Windows cuts a tooltip at 127, after the version.
++            let length = super::version_label().encode_utf16().count()
++                + 3
++                + listening.encode_utf16().count();
++            assert!(length <= 127, "{language}: {length}");
++            assert_eq!(StandbyMenu::Off.tooltip(strings), None);
++            assert_eq!(StandbyMenu::On.tooltip(strings), None);
++        }
++    }
++
+     #[test]
+     fn idle_and_busy_menus_differ() {
+         assert_ne!(inputs(false), inputs(true));
+diff --git a/src/i18n/locales/ar/translation.json b/src/i18n/locales/ar/translation.json
+index e4eeebf5..bb8a00e9 100644
+--- a/src/i18n/locales/ar/translation.json
++++ b/src/i18n/locales/ar/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ الاختصارات محجوبة بواسطة Secure Input",
+     "language": "اللغة",
+     "autoLanguage": "تلقائي",
+-    "otherLanguages": "لغات أخرى"
++    "otherLanguages": "لغات أخرى",
++    "standby": "وضع الاستعداد",
++    "standbyListening": "وضع الاستعداد: يستمع إلى \"Hey Jarvis\"",
++    "standbyPaused": "وضع الاستعداد متوقف مؤقتًا"
+   },
+   "sidebar": {
+     "general": "عام",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "جاري التفريغ...",
+     "processing": "جاري المعالجة...",
+-    "loadingModel": "جارٍ تحميل النموذج..."
++    "loadingModel": "جارٍ تحميل النموذج...",
++    "standby": "وضع الاستعداد"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "قد يحظر {{name}} اختصارًا واحدًا",
+diff --git a/src/i18n/locales/bg/translation.json b/src/i18n/locales/bg/translation.json
+index 5f55229c..40804b66 100644
+--- a/src/i18n/locales/bg/translation.json
++++ b/src/i18n/locales/bg/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Бързите клавиши са блокирани от Secure Input",
+     "language": "Език",
+     "autoLanguage": "Автоматично",
+-    "otherLanguages": "Други езици"
++    "otherLanguages": "Други езици",
++    "standby": "Режим на изчакване",
++    "standbyListening": "Режим на изчакване: слуша за „Hey Jarvis“",
++    "standbyPaused": "Режимът на изчакване е на пауза"
+   },
+   "sidebar": {
+     "general": "Общи",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Транскрибиране...",
+     "processing": "Обработка...",
+-    "loadingModel": "Зареждане на модела..."
++    "loadingModel": "Зареждане на модела...",
++    "standby": "Режим на изчакване"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} може да блокира 1 бърз клавиш",
+diff --git a/src/i18n/locales/ca/translation.json b/src/i18n/locales/ca/translation.json
+index 12f8bad1..a0dc9e49 100644
+--- a/src/i18n/locales/ca/translation.json
++++ b/src/i18n/locales/ca/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Dreceres blocades per l'entrada segura",
+     "language": "Llengua",
+     "autoLanguage": "Automàtica",
+-    "otherLanguages": "Altres llengües"
++    "otherLanguages": "Altres llengües",
++    "standby": "Mode d'espera",
++    "standbyListening": "Mode d'espera: escoltant «Hey Jarvis»",
++    "standbyPaused": "Mode d'espera en pausa"
+   },
+   "sidebar": {
+     "general": "General",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "S'està transcrivint...",
+     "processing": "S'està processant...",
+-    "loadingModel": "S'està carregant el model..."
++    "loadingModel": "S'està carregant el model...",
++    "standby": "Mode d'espera"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} pot estar blocant 1 drecera",
+diff --git a/src/i18n/locales/cs/translation.json b/src/i18n/locales/cs/translation.json
+index 01c34edb..bc2c71b4 100644
+--- a/src/i18n/locales/cs/translation.json
++++ b/src/i18n/locales/cs/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Zkratky blokuje Secure Input",
+     "language": "Jazyk",
+     "autoLanguage": "Automaticky",
+-    "otherLanguages": "Další jazyky"
++    "otherLanguages": "Další jazyky",
++    "standby": "Pohotovostní režim",
++    "standbyListening": "Pohotovostní režim: poslouchá „Hey Jarvis“",
++    "standbyPaused": "Pohotovostní režim je pozastaven"
+   },
+   "sidebar": {
+     "general": "Obecné",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Přepisuji...",
+     "processing": "Zpracovávám...",
+-    "loadingModel": "Načítání modelu..."
++    "loadingModel": "Načítání modelu...",
++    "standby": "Pohotovostní režim"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} může blokovat 1 zkratku",
+diff --git a/src/i18n/locales/da/translation.json b/src/i18n/locales/da/translation.json
+index 45ab5140..a52e0326 100644
+--- a/src/i18n/locales/da/translation.json
++++ b/src/i18n/locales/da/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Genveje blokeret af Secure Input",
+     "language": "Sprog",
+     "autoLanguage": "Automatisk",
+-    "otherLanguages": "Andre sprog"
++    "otherLanguages": "Andre sprog",
++    "standby": "Standby",
++    "standbyListening": "Standby: lytter efter \"Hey Jarvis\"",
++    "standbyPaused": "Standby er sat på pause"
+   },
+   "sidebar": {
+     "general": "Generelt",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transskriberer...",
+     "processing": "Behandler...",
+-    "loadingModel": "Indlæser model..."
++    "loadingModel": "Indlæser model...",
++    "standby": "Standby"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} blokerer muligvis 1 genvej",
+diff --git a/src/i18n/locales/de/translation.json b/src/i18n/locales/de/translation.json
+index cadc7b5e..ec775340 100644
+--- a/src/i18n/locales/de/translation.json
++++ b/src/i18n/locales/de/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Tastenkürzel durch Secure Input blockiert",
+     "language": "Sprache",
+     "autoLanguage": "Automatisch",
+-    "otherLanguages": "Weitere Sprachen"
++    "otherLanguages": "Weitere Sprachen",
++    "standby": "Standby",
++    "standbyListening": "Standby: hört auf „Hey Jarvis“",
++    "standbyPaused": "Standby pausiert"
+   },
+   "sidebar": {
+     "general": "Allgemein",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transkribiere...",
+     "processing": "Verarbeite...",
+-    "loadingModel": "Modell wird geladen..."
++    "loadingModel": "Modell wird geladen...",
++    "standby": "Standby"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} blockiert möglicherweise 1 Tastenkürzel",
+diff --git a/src/i18n/locales/en/translation.json b/src/i18n/locales/en/translation.json
+index b3be592a..d16277ff 100644
+--- a/src/i18n/locales/en/translation.json
++++ b/src/i18n/locales/en/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
+     "language": "Language",
+     "autoLanguage": "Auto",
+-    "otherLanguages": "Other Languages"
++    "otherLanguages": "Other Languages",
++    "standby": "Standby",
++    "standbyListening": "Standby: listening for \"Hey Jarvis\"",
++    "standbyPaused": "Standby paused"
+   },
+   "sidebar": {
+     "general": "General",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transcribing...",
+     "processing": "Processing...",
+-    "loadingModel": "Loading model..."
++    "loadingModel": "Loading model...",
++    "standby": "Standby"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",
+diff --git a/src/i18n/locales/es/translation.json b/src/i18n/locales/es/translation.json
+index d78aeeda..adabca97 100644
+--- a/src/i18n/locales/es/translation.json
++++ b/src/i18n/locales/es/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Atajos bloqueados por Secure Input",
+     "language": "Idioma",
+     "autoLanguage": "Automático",
+-    "otherLanguages": "Otros idiomas"
++    "otherLanguages": "Otros idiomas",
++    "standby": "Modo de espera",
++    "standbyListening": "Modo de espera: escuchando «Hey Jarvis»",
++    "standbyPaused": "Modo de espera en pausa"
+   },
+   "sidebar": {
+     "general": "General",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transcribiendo...",
+     "processing": "Procesando...",
+-    "loadingModel": "Cargando modelo..."
++    "loadingModel": "Cargando modelo...",
++    "standby": "Modo de espera"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} puede estar bloqueando 1 atajo",
+diff --git a/src/i18n/locales/fr/translation.json b/src/i18n/locales/fr/translation.json
+index 1d684d83..42fdf361 100644
+--- a/src/i18n/locales/fr/translation.json
++++ b/src/i18n/locales/fr/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Raccourcis bloqués par Secure Input",
+     "language": "Langue",
+     "autoLanguage": "Automatique",
+-    "otherLanguages": "Autres langues"
++    "otherLanguages": "Autres langues",
++    "standby": "Veille",
++    "standbyListening": "Veille : à l'écoute de « Hey Jarvis »",
++    "standbyPaused": "Veille en pause"
+   },
+   "sidebar": {
+     "general": "Général",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transcription...",
+     "processing": "Traitement...",
+-    "loadingModel": "Chargement du modèle..."
++    "loadingModel": "Chargement du modèle...",
++    "standby": "Veille"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} bloque peut-être 1 raccourci",
+diff --git a/src/i18n/locales/he/translation.json b/src/i18n/locales/he/translation.json
+index da4ef00c..fd314682 100644
+--- a/src/i18n/locales/he/translation.json
++++ b/src/i18n/locales/he/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ קיצורי המקשים חסומים על ידי Secure Input",
+     "language": "שפה",
+     "autoLanguage": "אוטומטי",
+-    "otherLanguages": "שפות אחרות"
++    "otherLanguages": "שפות אחרות",
++    "standby": "המתנה",
++    "standbyListening": "המתנה: מאזין ל-\"Hey Jarvis\"",
++    "standbyPaused": "ההמתנה מושהית"
+   },
+   "sidebar": {
+     "general": "כללי",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "מתמלל...",
+     "processing": "מעבד...",
+-    "loadingModel": "טוען מודל..."
++    "loadingModel": "טוען מודל...",
++    "standby": "המתנה"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "ייתכן ש-{{name}} חוסם קיצור דרך אחד",
+diff --git a/src/i18n/locales/hi/translation.json b/src/i18n/locales/hi/translation.json
+index 8dd7f0fa..f627142a 100644
+--- a/src/i18n/locales/hi/translation.json
++++ b/src/i18n/locales/hi/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Secure Input ने शॉर्टकट ब्लॉक किए हैं",
+     "language": "भाषा",
+     "autoLanguage": "ऑटो",
+-    "otherLanguages": "अन्य भाषाएँ"
++    "otherLanguages": "अन्य भाषाएँ",
++    "standby": "स्टैंडबाय",
++    "standbyListening": "स्टैंडबाय: \"Hey Jarvis\" के लिए सुन रहा है",
++    "standbyPaused": "स्टैंडबाय रुका हुआ है"
+   },
+   "sidebar": {
+     "general": "सामान्य",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "ट्रांसक्राइब हो रहा है...",
+     "processing": "प्रोसेस हो रहा है...",
+-    "loadingModel": "मॉडल लोड हो रहा है..."
++    "loadingModel": "मॉडल लोड हो रहा है...",
++    "standby": "स्टैंडबाय"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} शायद 1 शॉर्टकट को ब्लॉक कर रहा है",
+diff --git a/src/i18n/locales/hu/translation.json b/src/i18n/locales/hu/translation.json
+index 2311a35e..24c532d1 100644
+--- a/src/i18n/locales/hu/translation.json
++++ b/src/i18n/locales/hu/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ A Biztonságos bevitel letiltotta a billentyűparancsokat",
+     "language": "Nyelv",
+     "autoLanguage": "Automatikus",
+-    "otherLanguages": "További nyelvek"
++    "otherLanguages": "További nyelvek",
++    "standby": "Készenlét",
++    "standbyListening": "Készenlét: a „Hey Jarvis” hívásra figyel",
++    "standbyPaused": "Készenlét szüneteltetve"
+   },
+   "sidebar": {
+     "general": "Általános",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Átírás...",
+     "processing": "Feldolgozás...",
+-    "loadingModel": "Modell betöltése..."
++    "loadingModel": "Modell betöltése...",
++    "standby": "Készenlét"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} 1 billentyűparancsot blokkolhat",
+diff --git a/src/i18n/locales/hy/translation.json b/src/i18n/locales/hy/translation.json
+index 3337c729..659948d3 100644
+--- a/src/i18n/locales/hy/translation.json
++++ b/src/i18n/locales/hy/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Secure Input-ն արգելափակում է դյուրանցումները",
+     "language": "Լեզու",
+     "autoLanguage": "Ավտոմատ",
+-    "otherLanguages": "Այլ լեզուներ"
++    "otherLanguages": "Այլ լեզուներ",
++    "standby": "Սպասման ռեժիմ",
++    "standbyListening": "Սպասման ռեժիմ. լսում է «Hey Jarvis»",
++    "standbyPaused": "Սպասման ռեժիմը դադարեցված է"
+   },
+   "sidebar": {
+     "general": "Ընդհանուր",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Տառադարձվում է…",
+     "processing": "Մշակվում է…",
+-    "loadingModel": "Բեռնվում է մոդելը…"
++    "loadingModel": "Բեռնվում է մոդելը…",
++    "standby": "Սպասման ռեժիմ"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}}-ը կարող է արգելափակել 1 դյուրանցում",
+diff --git a/src/i18n/locales/id/translation.json b/src/i18n/locales/id/translation.json
+index d1130078..562d301d 100644
+--- a/src/i18n/locales/id/translation.json
++++ b/src/i18n/locales/id/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Pintasan diblokir oleh Secure Input",
+     "language": "Bahasa",
+     "autoLanguage": "Otomatis",
+-    "otherLanguages": "Bahasa Lain"
++    "otherLanguages": "Bahasa Lain",
++    "standby": "Siaga",
++    "standbyListening": "Siaga: mendengarkan \"Hey Jarvis\"",
++    "standbyPaused": "Siaga dijeda"
+   },
+   "sidebar": {
+     "general": "Umum",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Mentranskripsikan...",
+     "processing": "Memproses...",
+-    "loadingModel": "Memuat model..."
++    "loadingModel": "Memuat model...",
++    "standby": "Siaga"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} mungkin memblokir 1 pintasan",
+diff --git a/src/i18n/locales/it/translation.json b/src/i18n/locales/it/translation.json
+index 2c86e64c..7f602f60 100644
+--- a/src/i18n/locales/it/translation.json
++++ b/src/i18n/locales/it/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Scorciatoie bloccate da Secure Input",
+     "language": "Lingua",
+     "autoLanguage": "Automatico",
+-    "otherLanguages": "Altre lingue"
++    "otherLanguages": "Altre lingue",
++    "standby": "Standby",
++    "standbyListening": "Standby: in ascolto di \"Hey Jarvis\"",
++    "standbyPaused": "Standby in pausa"
+   },
+   "sidebar": {
+     "general": "Generale",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Trascrizione...",
+     "processing": "Elaborazione...",
+-    "loadingModel": "Caricamento del modello..."
++    "loadingModel": "Caricamento del modello...",
++    "standby": "Standby"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} potrebbe bloccare 1 scorciatoia",
+diff --git a/src/i18n/locales/ja/translation.json b/src/i18n/locales/ja/translation.json
+index 1db137a8..1f171271 100644
+--- a/src/i18n/locales/ja/translation.json
++++ b/src/i18n/locales/ja/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Secure Input でショートカットがブロック中",
+     "language": "言語",
+     "autoLanguage": "自動",
+-    "otherLanguages": "その他の言語"
++    "otherLanguages": "その他の言語",
++    "standby": "スタンバイ",
++    "standbyListening": "スタンバイ: 「Hey Jarvis」を待っています",
++    "standbyPaused": "スタンバイ一時停止中"
+   },
+   "sidebar": {
+     "general": "一般",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "文字起こし中…",
+     "processing": "処理中…",
+-    "loadingModel": "モデルを読み込み中…"
++    "loadingModel": "モデルを読み込み中…",
++    "standby": "スタンバイ"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} が1個のショートカットをブロックしている可能性があります",
+diff --git a/src/i18n/locales/ko/translation.json b/src/i18n/locales/ko/translation.json
+index 163a6f0d..c438dc1a 100644
+--- a/src/i18n/locales/ko/translation.json
++++ b/src/i18n/locales/ko/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Secure Input으로 단축키가 차단됨",
+     "language": "언어",
+     "autoLanguage": "자동",
+-    "otherLanguages": "기타 언어"
++    "otherLanguages": "기타 언어",
++    "standby": "대기 모드",
++    "standbyListening": "대기 모드: \"Hey Jarvis\" 듣는 중",
++    "standbyPaused": "대기 모드 일시 중지됨"
+   },
+   "sidebar": {
+     "general": "일반",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "텍스트로 변환 중...",
+     "processing": "처리 중...",
+-    "loadingModel": "모델 로딩 중..."
++    "loadingModel": "모델 로딩 중...",
++    "standby": "대기 모드"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}}이(가) 단축키 1개를 차단하고 있을 수 있습니다",
+diff --git a/src/i18n/locales/ne/translation.json b/src/i18n/locales/ne/translation.json
+index 5b50483c..c69a9f1c 100644
+--- a/src/i18n/locales/ne/translation.json
++++ b/src/i18n/locales/ne/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Secure Input ले सर्टकटहरू रोकेको छ",
+     "language": "भाषा",
+     "autoLanguage": "स्वतः",
+-    "otherLanguages": "अन्य भाषाहरू"
++    "otherLanguages": "अन्य भाषाहरू",
++    "standby": "स्ट्यान्डबाइ",
++    "standbyListening": "स्ट्यान्डबाइ: \"Hey Jarvis\" सुन्दै",
++    "standbyPaused": "स्ट्यान्डबाइ रोकिएको छ"
+   },
+   "sidebar": {
+     "general": "सामान्य",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "ट्रान्सक्राइब गरिँदैछ...",
+     "processing": "प्रशोधन गरिँदैछ...",
+-    "loadingModel": "मोडेल लोड गरिँदैछ..."
++    "loadingModel": "मोडेल लोड गरिँदैछ...",
++    "standby": "स्ट्यान्डबाइ"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} ले 1 सर्टकट रोकिरहेको हुन सक्छ",
+diff --git a/src/i18n/locales/nl/translation.json b/src/i18n/locales/nl/translation.json
+index 2ffccc34..9f991e2c 100644
+--- a/src/i18n/locales/nl/translation.json
++++ b/src/i18n/locales/nl/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Sneltoetsen geblokkeerd door Secure Input",
+     "language": "Taal",
+     "autoLanguage": "Automatisch",
+-    "otherLanguages": "Andere talen"
++    "otherLanguages": "Andere talen",
++    "standby": "Stand-by",
++    "standbyListening": "Stand-by: luistert naar \"Hey Jarvis\"",
++    "standbyPaused": "Stand-by gepauzeerd"
+   },
+   "sidebar": {
+     "general": "Algemeen",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transcriberen...",
+     "processing": "Verwerken...",
+-    "loadingModel": "Model laden..."
++    "loadingModel": "Model laden...",
++    "standby": "Stand-by"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} blokkeert mogelijk 1 sneltoets",
+diff --git a/src/i18n/locales/pl/translation.json b/src/i18n/locales/pl/translation.json
+index 80fde122..db608e75 100644
+--- a/src/i18n/locales/pl/translation.json
++++ b/src/i18n/locales/pl/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Skróty zablokowane przez Secure Input",
+     "language": "Język",
+     "autoLanguage": "Automatycznie",
+-    "otherLanguages": "Inne języki"
++    "otherLanguages": "Inne języki",
++    "standby": "Czuwanie",
++    "standbyListening": "Czuwanie: nasłuchuje „Hey Jarvis”",
++    "standbyPaused": "Czuwanie wstrzymane"
+   },
+   "sidebar": {
+     "general": "Ogólne",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transkrypcja...",
+     "processing": "Przetwarzanie...",
+-    "loadingModel": "Wczytywanie modelu..."
++    "loadingModel": "Wczytywanie modelu...",
++    "standby": "Czuwanie"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} może blokować 1 skrót",
+diff --git a/src/i18n/locales/pt/translation.json b/src/i18n/locales/pt/translation.json
+index 097d0050..9c5b4bdd 100644
+--- a/src/i18n/locales/pt/translation.json
++++ b/src/i18n/locales/pt/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Atalhos bloqueados pelo Secure Input",
+     "language": "Idioma",
+     "autoLanguage": "Automático",
+-    "otherLanguages": "Outros idiomas"
++    "otherLanguages": "Outros idiomas",
++    "standby": "Modo de espera",
++    "standbyListening": "Modo de espera: ouvindo \"Hey Jarvis\"",
++    "standbyPaused": "Modo de espera pausado"
+   },
+   "sidebar": {
+     "general": "Geral",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transcrevendo...",
+     "processing": "Processando...",
+-    "loadingModel": "Carregando modelo..."
++    "loadingModel": "Carregando modelo...",
++    "standby": "Modo de espera"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} pode estar bloqueando 1 atalho",
+diff --git a/src/i18n/locales/ru/translation.json b/src/i18n/locales/ru/translation.json
+index 758a145e..b51570cd 100644
+--- a/src/i18n/locales/ru/translation.json
++++ b/src/i18n/locales/ru/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Сочетания клавиш заблокированы Secure Input",
+     "language": "Язык",
+     "autoLanguage": "Авто",
+-    "otherLanguages": "Другие языки"
++    "otherLanguages": "Другие языки",
++    "standby": "Режим ожидания",
++    "standbyListening": "Режим ожидания: слушает «Hey Jarvis»",
++    "standbyPaused": "Режим ожидания приостановлен"
+   },
+   "sidebar": {
+     "general": "Общие",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Расшифровка...",
+     "processing": "Обработка...",
+-    "loadingModel": "Загрузка модели..."
++    "loadingModel": "Загрузка модели...",
++    "standby": "Режим ожидания"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} может блокировать 1 сочетание клавиш",
+diff --git a/src/i18n/locales/sv/translation.json b/src/i18n/locales/sv/translation.json
+index e1959d15..0a517055 100644
+--- a/src/i18n/locales/sv/translation.json
++++ b/src/i18n/locales/sv/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Kortkommandon blockeras av Secure Input",
+     "language": "Språk",
+     "autoLanguage": "Automatiskt",
+-    "otherLanguages": "Andra språk"
++    "otherLanguages": "Andra språk",
++    "standby": "Standby",
++    "standbyListening": "Standby: lyssnar efter \"Hey Jarvis\"",
++    "standbyPaused": "Standby pausat"
+   },
+   "sidebar": {
+     "general": "Allmänt",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transkriberar...",
+     "processing": "Bearbetar...",
+-    "loadingModel": "Laddar modell..."
++    "loadingModel": "Laddar modell...",
++    "standby": "Standby"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} kanske blockerar 1 kortkommando",
+diff --git a/src/i18n/locales/th/translation.json b/src/i18n/locales/th/translation.json
+index 7f7b7118..0752e7cd 100644
+--- a/src/i18n/locales/th/translation.json
++++ b/src/i18n/locales/th/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ ปุ่มลัดถูกบล็อกโดย Secure Input",
+     "language": "ภาษา",
+     "autoLanguage": "อัตโนมัติ",
+-    "otherLanguages": "ภาษาอื่น"
++    "otherLanguages": "ภาษาอื่น",
++    "standby": "สแตนด์บาย",
++    "standbyListening": "สแตนด์บาย: กำลังฟัง \"Hey Jarvis\"",
++    "standbyPaused": "หยุดสแตนด์บายชั่วคราว"
+   },
+   "sidebar": {
+     "general": "ทั่วไป",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "กำลังถอดเสียง...",
+     "processing": "กำลังประมวลผล...",
+-    "loadingModel": "กำลังโหลดโมเดล..."
++    "loadingModel": "กำลังโหลดโมเดล...",
++    "standby": "สแตนด์บาย"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} อาจกำลังบล็อกปุ่มลัด 1 รายการ",
+diff --git a/src/i18n/locales/tr/translation.json b/src/i18n/locales/tr/translation.json
+index e10d329c..42c658cd 100644
+--- a/src/i18n/locales/tr/translation.json
++++ b/src/i18n/locales/tr/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Kısayollar Secure Input tarafından engelleniyor",
+     "language": "Dil",
+     "autoLanguage": "Otomatik",
+-    "otherLanguages": "Diğer Diller"
++    "otherLanguages": "Diğer Diller",
++    "standby": "Bekleme",
++    "standbyListening": "Bekleme: \"Hey Jarvis\" dinleniyor",
++    "standbyPaused": "Bekleme duraklatıldı"
+   },
+   "sidebar": {
+     "general": "Genel",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Transkribe ediliyor...",
+     "processing": "İşleniyor...",
+-    "loadingModel": "Model yükleniyor..."
++    "loadingModel": "Model yükleniyor...",
++    "standby": "Bekleme"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} 1 kısayolu engelliyor olabilir",
+diff --git a/src/i18n/locales/uk/translation.json b/src/i18n/locales/uk/translation.json
+index 3d6ce99e..9703e21b 100644
+--- a/src/i18n/locales/uk/translation.json
++++ b/src/i18n/locales/uk/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Комбінації клавіш заблоковано Secure Input",
+     "language": "Мова",
+     "autoLanguage": "Авто",
+-    "otherLanguages": "Інші мови"
++    "otherLanguages": "Інші мови",
++    "standby": "Режим очікування",
++    "standbyListening": "Режим очікування: слухає «Hey Jarvis»",
++    "standbyPaused": "Режим очікування призупинено"
+   },
+   "sidebar": {
+     "general": "Загальні",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Обробка...",
+     "processing": "Постобробка...",
+-    "loadingModel": "Завантаження моделі..."
++    "loadingModel": "Завантаження моделі...",
++    "standby": "Режим очікування"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} може блокувати 1 комбінацію клавіш",
+diff --git a/src/i18n/locales/vi/translation.json b/src/i18n/locales/vi/translation.json
+index 7354b6d4..df1d1a69 100644
+--- a/src/i18n/locales/vi/translation.json
++++ b/src/i18n/locales/vi/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ Phím tắt bị Secure Input chặn",
+     "language": "Ngôn ngữ",
+     "autoLanguage": "Tự động",
+-    "otherLanguages": "Ngôn ngữ khác"
++    "otherLanguages": "Ngôn ngữ khác",
++    "standby": "Chế độ chờ",
++    "standbyListening": "Chế độ chờ: đang nghe \"Hey Jarvis\"",
++    "standbyPaused": "Chế độ chờ đã tạm dừng"
+   },
+   "sidebar": {
+     "general": "Chung",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "Đang chuyển đổi...",
+     "processing": "Đang xử lý...",
+-    "loadingModel": "Đang tải mô hình..."
++    "loadingModel": "Đang tải mô hình...",
++    "standby": "Chế độ chờ"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} có thể đang chặn 1 phím tắt",
+diff --git a/src/i18n/locales/zh-TW/translation.json b/src/i18n/locales/zh-TW/translation.json
+index dd93315f..15d5cd72 100644
+--- a/src/i18n/locales/zh-TW/translation.json
++++ b/src/i18n/locales/zh-TW/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ 快捷鍵被 Secure Input 阻擋",
+     "language": "語言",
+     "autoLanguage": "自動",
+-    "otherLanguages": "其他語言"
++    "otherLanguages": "其他語言",
++    "standby": "待機",
++    "standbyListening": "待機：正在等待「Hey Jarvis」",
++    "standbyPaused": "待機已暫停"
+   },
+   "sidebar": {
+     "general": "一般",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "正在轉錄...",
+     "processing": "處理中...",
+-    "loadingModel": "正在載入模型..."
++    "loadingModel": "正在載入模型...",
++    "standby": "待機"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} 可能正在阻擋 1 個快捷鍵",
+diff --git a/src/i18n/locales/zh/translation.json b/src/i18n/locales/zh/translation.json
+index d2a98229..d7370aaa 100644
+--- a/src/i18n/locales/zh/translation.json
++++ b/src/i18n/locales/zh/translation.json
+@@ -10,7 +10,10 @@
+     "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
+     "language": "语言",
+     "autoLanguage": "自动",
+-    "otherLanguages": "其他语言"
++    "otherLanguages": "其他语言",
++    "standby": "待机",
++    "standbyListening": "待机：正在等待“Hey Jarvis”",
++    "standbyPaused": "待机已暂停"
+   },
+   "sidebar": {
+     "general": "通用",
+@@ -984,7 +987,8 @@
+   "overlay": {
+     "transcribing": "正在转录...",
+     "processing": "处理中...",
+-    "loadingModel": "正在加载模型..."
++    "loadingModel": "正在加载模型...",
++    "standby": "待机"
+   },
+   "secureInput": {
+     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",
+diff --git a/src/overlay/RecordingOverlay.tsx b/src/overlay/RecordingOverlay.tsx
+index 2e0a4692..db1246fe 100644
+--- a/src/overlay/RecordingOverlay.tsx
++++ b/src/overlay/RecordingOverlay.tsx
+@@ -21,6 +21,7 @@ type OverlayState =
+   | "streaming"
+   | "transcribing"
+   | "processing"
++  | "standby"
+   | "notice"
+   | "live_notice";
+ 
+@@ -337,6 +338,17 @@ const RecordingOverlay: React.FC = () => {
+     </div>
+   );
+ 
++  // Standby stays up for hours, so nothing in it moves. `data-standby` is how
++  // overlay.rs checks that the pill is really drawn before it lets standby listen.
++  const standbyRow = (
++    <div className="sbase" data-standby>
++      <div className="sbase-l">
++        <span className="sdot" style={{ background: "var(--s-accent)" }} />
++      </div>
++      <span className="swork-label">{t("overlay.standby")}</span>
++    </div>
++  );
++
+   const noticeRow = (
+     <div className="sbase snotice">
+       <NoticeBadgeIcon className="nglyph" />
+@@ -449,9 +461,11 @@ const RecordingOverlay: React.FC = () => {
+       >
+         {shownNotice
+           ? noticeRow
+-          : working
+-            ? workingRow(workLabel, true)
+-            : listeningRow(false, true)}
++          : state === "standby"
++            ? standbyRow
++            : working
++              ? workingRow(workLabel, true)
++              : listeningRow(false, true)}
+       </div>
+     </div>
+   );
+-- 
+2.48.1.windows.1
+

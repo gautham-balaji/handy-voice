@@ -1,7 +1,7 @@
 From 613b8a6d54e06ac74286e101fbe5f08f3113d67b Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 00:20:55 +0530
-Subject: [PATCH 29/31] feat(scripts): -Jarvis switch and wake-like starts in
+Subject: [PATCH 29/53] feat(scripts): -Jarvis switch and wake-like starts in
  the history peek
 
 ---

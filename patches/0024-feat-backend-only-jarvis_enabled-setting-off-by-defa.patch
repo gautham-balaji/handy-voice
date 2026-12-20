@@ -1,7 +1,7 @@
 From e245d472b062e3c48fe61908860d0d4f1155463b Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 23:50:57 +0530
-Subject: [PATCH 24/31] feat: backend-only jarvis_enabled setting, off by
+Subject: [PATCH 24/53] feat: backend-only jarvis_enabled setting, off by
  default
 
 The only switch that will turn Jarvis voice commands on; the rules file can change phrases but never enable injection. It uses a plain comment so the generated bindings gain just the field, added here by hand in specta's format.

@@ -1,7 +1,7 @@
 From 435c54029c88b6204df7bc65379a00fd633e7265 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 00:17:41 +0530
-Subject: [PATCH 28/31] feat: Jarvis commands in session mode
+Subject: [PATCH 28/53] feat: Jarvis commands in session mode
 
 Session segments now carry when their speech began and ended, and the worker arms the next utterance from those times, not from when it got to them. A command in a session follows the per-action focus policy (keys and tab shortcuts need the window speech began in; scroll and switch window always run), resets the spacing memory, and still honours a trailing stop listening. Jarvis stop releases keys and drops the arm and any pending confirmation without ending the session. Command counts reset when a session ends.
 ---

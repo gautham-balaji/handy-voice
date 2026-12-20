@@ -1,7 +1,7 @@
 From 692ef58cb9739c85dda46ec52f838be5240688a3 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 01:03:35 +0530
-Subject: [PATCH 13/31] feat: optional session safety timeout, off by default
+Subject: [PATCH 13/53] feat: optional session safety timeout, off by default
 
 session_safety_timeout_s (default 0, off) ends a session after that long
 with no speech, counted from the latest speech onset or finished

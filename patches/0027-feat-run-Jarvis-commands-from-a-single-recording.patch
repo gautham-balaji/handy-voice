@@ -1,7 +1,7 @@
 From c9cf6daacd3f7431ccd0e4f456de5facf9c4f84c Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 00:13:41 +0530
-Subject: [PATCH 27/31] feat: run Jarvis commands from a single recording
+Subject: [PATCH 27/53] feat: run Jarvis commands from a single recording
 
 With jarvis_enabled on, deliver_capture looks for a command on the raw transcript before post-processing and the hook. A command runs through the executor on its own thread and pastes nothing; a wake phrase alone arms the next recording, read when it starts, with the arm beep; a few unmatched words are swallowed with the error beep. History still keeps the raw text. With the setting off the gate returns at once and the existing path is unchanged.
 ---

@@ -1,0 +1,1365 @@
+From fd12f0eb01d89835c0f8129d4f556d9e301bcb1f Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:45:20 +0530
+Subject: [PATCH 45/53] feat: start a session by voice
+
+---
+ src-tauri/src/actions.rs                   |  86 +++---
+ src-tauri/src/clipboard.rs                 |  39 ++-
+ src-tauri/src/managers/audio.rs            |   1 -
+ src-tauri/src/session.rs                   | 212 ++++++++++++-
+ src-tauri/src/standby.rs                   | 327 +++++++++++++++++++--
+ src-tauri/src/transcription_coordinator.rs | 207 ++++++++++++-
+ 6 files changed, 809 insertions(+), 63 deletions(-)
+
+diff --git a/src-tauri/src/actions.rs b/src-tauri/src/actions.rs
+index 2449fa4f..abf6d880 100644
+--- a/src-tauri/src/actions.rs
++++ b/src-tauri/src/actions.rs
+@@ -388,7 +388,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+                 let (final_text, force_submit, control) = match &voice_session {
+                     // A session also listens for "stop listening", with or
+                     // without voice rules.
+-                    Some(_) => session::apply_rules(
++                    Some(s) => s.apply_rules(
+                         get_settings(&ah).voice_rules_enabled,
+                         final_text,
+                         &voice_rules_file::config(&ah),
+@@ -452,15 +452,20 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+                                 _ => final_text,
+                             };
+                             let session_text = voice_session.as_ref().map(|_| final_text.clone());
++                            let never_submit =
++                                voice_session.as_ref().is_some_and(|s| !s.may_submit);
+                             let pasted = if focus_blocked {
+                                 Err(FOCUS_CHANGED.to_string())
+                             } else if final_text.is_empty() {
+                                 utils::submit_without_paste(ah_clone.clone())
+-                            } else if force_submit {
++                            } else if force_submit || never_submit {
+                                 utils::paste_with_options(
+                                     final_text,
+                                     ah_clone.clone(),
+-                                    utils::PasteOptions { force_submit },
++                                    utils::PasteOptions {
++                                        force_submit,
++                                        never_submit,
++                                    },
+                                 )
+                             } else {
+                                 utils::paste(final_text, ah_clone.clone())
+@@ -530,7 +535,7 @@ pub(crate) async fn deliver_capture(samples: Vec<f32>, ctx: DeliveryContext) {
+                                 let typed = outcome == TranscriptionOutcome::Typed;
+                                 s.send(SessionReport {
+                                     pasted: typed.then(|| {
+-                                        session::pasted_text(
++                                        s.pasted_text(
+                                             text,
+                                             window_now,
+                                             force_submit,
+@@ -1139,47 +1144,58 @@ pub(crate) async fn process_transcription_output(
+     }
+ }
+ 
++/// Starts loading the ASR and VAD models, in parallel and in the background.
++/// False, after telling the user why, if nothing can transcribe a recording:
++/// then don't open the mic.
++pub(crate) fn prepare_to_record(app: &AppHandle) -> bool {
++    let tm = app.state::<Arc<TranscriptionManager>>();
++    let rm = app.state::<Arc<AudioRecordingManager>>();
++
++    // An empty selection has nothing to load; the check below says so.
++    let selected_model = get_settings(app).selected_model;
++    let load_started = !selected_model.is_empty() && tm.initiate_model_load(true);
++    let rm_clone = Arc::clone(&rm);
++    std::thread::spawn(move || {
++        if let Err(e) = rm_clone.preload_vad() {
++            debug!("VAD pre-load failed: {}", e);
++        }
++    });
++
++    // A load started above reports its own failure; one already running
++    // doesn't.
++    if !tm.is_model_loaded() {
++        if selected_model.is_empty() {
++            warn!("Not starting recording: no model is selected");
++            tm.raise_no_model_selected();
++            return false;
++        }
++        if let Err(e) = app
++            .state::<Arc<ModelManager>>()
++            .get_model_path(&selected_model)
++        {
++            warn!("Not starting recording: no model can transcribe it ({})", e);
++            if !load_started {
++                tm.raise_model_load_failed(&selected_model, &e);
++            }
++            return false;
++        }
++    }
++    true
++}
++
+ impl ShortcutAction for TranscribeAction {
+     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+         let start_time = Instant::now();
+         debug!("TranscribeAction::start called for binding: {}", binding_id);
+ 
+-        // Load model in the background
+         let tm = app.state::<Arc<TranscriptionManager>>();
+         let rm = app.state::<Arc<AudioRecordingManager>>();
+ 
+-        // Load ASR model and VAD model in parallel
+         let kickoff_started = Instant::now();
+-        // An empty selection has nothing to load; the check below says so.
+-        let selected_model = get_settings(app).selected_model;
+-        let load_started = !selected_model.is_empty() && tm.initiate_model_load(true);
+-        let rm_clone = Arc::clone(&rm);
+-        std::thread::spawn(move || {
+-            if let Err(e) = rm_clone.preload_vad() {
+-                debug!("VAD pre-load failed: {}", e);
+-            }
+-        });
+-        let kickoff_elapsed = kickoff_started.elapsed();
+-
+-        // Don't open the mic if nothing can transcribe the recording. A load
+-        // started above reports its own failure; one already running doesn't.
+-        if !tm.is_model_loaded() {
+-            if selected_model.is_empty() {
+-                warn!("Not starting recording: no model is selected");
+-                tm.raise_no_model_selected();
+-                return;
+-            }
+-            if let Err(e) = app
+-                .state::<Arc<ModelManager>>()
+-                .get_model_path(&selected_model)
+-            {
+-                warn!("Not starting recording: no model can transcribe it ({})", e);
+-                if !load_started {
+-                    tm.raise_model_load_failed(&selected_model, &e);
+-                }
+-                return;
+-            }
++        if !prepare_to_record(app) {
++            return;
+         }
++        let kickoff_elapsed = kickoff_started.elapsed();
+ 
+         // handy-voice: with session mode on and Toggle activation, this press
+         // starts a hands-free session instead of a single recording.
+diff --git a/src-tauri/src/clipboard.rs b/src-tauri/src/clipboard.rs
+index fbc9dc8c..89ec24b1 100644
+--- a/src-tauri/src/clipboard.rs
++++ b/src-tauri/src/clipboard.rs
+@@ -901,6 +901,15 @@ pub struct PasteOptions {
+     /// Press the configured auto-submit key (Enter, Ctrl+Enter, ...) after
+     /// this paste even when the auto-submit setting is off.
+     pub force_submit: bool,
++    /// handy-voice: never press it after this paste, whatever the setting or
++    /// `force_submit` say.
++    pub never_submit: bool,
++}
++
++impl PasteOptions {
++    fn submits(self, auto_submit: bool, paste_method: PasteMethod) -> bool {
++        !self.never_submit && should_submit(auto_submit, self.force_submit, paste_method)
++    }
+ }
+ 
+ /// What [`paste`] did with the text.
+@@ -986,7 +995,7 @@ fn paste_as_configured(
+     options: PasteOptions,
+ ) -> Result<(), String> {
+     let paste_method = settings.paste_method;
+-    let submit = should_submit(settings.auto_submit, options.force_submit, paste_method);
++    let submit = options.submits(settings.auto_submit, paste_method);
+     let paste_delay_ms = settings.paste_delay_ms;
+     let paste_delay_after_ms = settings.paste_delay_after_ms;
+ 
+@@ -1245,6 +1254,34 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
+         assert!(!PasteOptions::default().force_submit);
+     }
+ 
++    #[test]
++    fn never_submit_beats_the_setting_and_a_spoken_send() {
++        for method in [
++            PasteMethod::CtrlV,
++            PasteMethod::Direct,
++            PasteMethod::ShiftInsert,
++            PasteMethod::CtrlShiftV,
++            PasteMethod::None,
++            PasteMethod::ExternalScript,
++        ] {
++            for (auto_submit, force_submit) in
++                [(false, false), (false, true), (true, false), (true, true)]
++            {
++                let options = |never_submit| PasteOptions {
++                    force_submit,
++                    never_submit,
++                };
++                assert!(!options(true).submits(auto_submit, method), "{method:?}");
++                // Without it, nothing changes.
++                assert_eq!(
++                    options(false).submits(auto_submit, method),
++                    should_submit(auto_submit, force_submit, method),
++                );
++            }
++        }
++        assert!(!PasteOptions::default().never_submit);
++    }
++
+     #[test]
+     fn clipboard_is_restored_before_key_injection_error_is_returned() {
+         let restored = Cell::new(false);
+diff --git a/src-tauri/src/managers/audio.rs b/src-tauri/src/managers/audio.rs
+index 5f1834d8..9b005ca9 100644
+--- a/src-tauri/src/managers/audio.rs
++++ b/src-tauri/src/managers/audio.rs
+@@ -1280,7 +1280,6 @@ impl AudioRecordingManager {
+     /// handy-voice: like [`Self::try_start_session_recording`], for a session
+     /// started by voice from standby. What was said since the wake phrase,
+     /// while the session was starting, becomes its first words.
+-    #[allow(dead_code)] // wired in batch 2b
+     pub fn try_start_voice_session_recording(
+         &self,
+         binding_id: &str,
+diff --git a/src-tauri/src/session.rs b/src-tauri/src/session.rs
+index ac04e26c..8324df72 100644
+--- a/src-tauri/src/session.rs
++++ b/src-tauri/src/session.rs
+@@ -28,6 +28,7 @@ use crate::settings::{get_settings, AppSettings, ShortcutActivation};
+ use crate::shortcut;
+ use crate::tray::{set_tray_state, TrayIconState};
+ use crate::utils;
++use crate::voice_rules_file;
+ use crate::TranscriptionCoordinator;
+ use log::{debug, error, info, warn};
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+@@ -99,6 +100,26 @@ fn safety_timeout_due(timeout_s: u64, last_speech: Instant, now: Instant) -> boo
+     timeout_s > 0 && now.saturating_duration_since(last_speech) >= Duration::from_secs(timeout_s)
+ }
+ 
++/// handy-voice standby: after how long with no speech a session ends; 0 is
++/// never. One started by voice may have been started by a television, so it
++/// also has `standby_idle_s`, and the shorter one counts.
++fn idle_timeout_s(voice: bool, safety_s: u64, standby_idle_s: u32) -> u64 {
++    if !voice {
++        return safety_s;
++    }
++    [safety_s, u64::from(standby_idle_s)]
++        .into_iter()
++        .filter(|s| *s > 0)
++        .min()
++        .unwrap_or(0)
++}
++
++/// Whether a session may press Enter after a paste. One started by voice only
++/// with `standby_session_send`.
++fn may_submit(voice: bool, config: &voice_rules::Config) -> bool {
++    !voice || config.standby_session_send
++}
++
+ /// What this session last pasted into one window since that window's last
+ /// submit (only its end, which is all spacing looks at).
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -134,7 +155,7 @@ pub(crate) struct PastedText {
+     submitted: bool,
+ }
+ 
+-pub(crate) fn pasted_text(
++fn pasted_text(
+     text: String,
+     window: Option<u64>,
+     force_submit: bool,
+@@ -205,7 +226,7 @@ pub(crate) struct SessionReport {
+ /// a stop phrase ("stop listening") is always recognized, then removed from
+ /// the text (owner decision 2). Returns the text to paste, whether to submit,
+ /// and the control.
+-pub(crate) fn apply_rules(
++fn apply_rules(
+     formatting: bool,
+     text: String,
+     base: &voice_rules::Config,
+@@ -238,6 +259,9 @@ pub(crate) struct SessionDelivery {
+     /// Foreground window when the utterance's speech began.
+     onset_window: Option<u64>,
+     focus_guard: bool,
++    /// Whether a spoken "send" or the auto-submit setting may press Enter.
++    /// "Jarvis, press enter" asks for it by name and is not affected.
++    pub(crate) may_submit: bool,
+     last: Option<LastPaste>,
+     /// Makes the WAV name unique.
+     pub(crate) file_tag: String,
+@@ -254,6 +278,37 @@ impl SessionDelivery {
+         }
+     }
+ 
++    /// [`apply_rules`]. Without `may_submit`, "send" is a word like any other.
++    pub(crate) fn apply_rules(
++        &self,
++        formatting: bool,
++        text: String,
++        base: &voice_rules::Config,
++    ) -> (String, bool, Option<Control>) {
++        if self.may_submit {
++            return apply_rules(formatting, text, base);
++        }
++        let base = voice_rules::Config {
++            enable_send: false,
++            ..base.clone()
++        };
++        let (text, _, control) = apply_rules(formatting, text, &base);
++        (text, false, control)
++    }
++
++    /// [`pasted_text`], which must know that Enter was not pressed.
++    pub(crate) fn pasted_text(
++        &self,
++        text: String,
++        window: Option<u64>,
++        force_submit: bool,
++        settings: &AppSettings,
++    ) -> PastedText {
++        let mut pasted = pasted_text(text, window, force_submit, settings);
++        pasted.submitted &= self.may_submit;
++        pasted
++    }
++
+     /// Whether a Jarvis `action` may run now (decision 6).
+     pub(crate) fn command_allowed(&self, action: Action, window_now: Option<u64>) -> bool {
+         command_allowed(action, self.focus_guard, self.onset_window, window_now)
+@@ -419,6 +474,21 @@ fn live() -> MutexGuard<'static, Option<LiveSession>> {
+ /// feedback settings say), one recording with offline VAD and segmenting,
+ /// and the worker. Runs on the coordinator thread as the `Start` effect.
+ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
++    start_session(app, binding_id, post_process, false);
++}
++
++/// handy-voice standby: "Hey Jarvis" starts a session, whatever the session
++/// and activation settings say. What was said while it was starting becomes
++/// its first words. Unless the rules file says otherwise, it never presses
++/// Enter after a paste, and it ends after a while without speech. Never
++/// post-processed. Runs on the coordinator thread.
++pub fn start_voice(app: &AppHandle, binding_id: &str) {
++    if actions::prepare_to_record(app) {
++        start_session(app, binding_id, false, true);
++    }
++}
++
++fn start_session(app: &AppHandle, binding_id: &str, post_process: bool, voice: bool) {
+     let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
+     let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+     let settings = get_settings(app);
+@@ -449,7 +519,12 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
+         probe: Some(probe),
+     };
+     // Offline VAD: its short hangover is what the segmenter's silence counts on.
+-    let readiness = match rm.try_start_session_recording(binding_id, VadPolicy::Offline, capture) {
++    let started = if voice {
++        rm.try_start_voice_session_recording(binding_id, VadPolicy::Offline, capture)
++    } else {
++        rm.try_start_session_recording(binding_id, VadPolicy::Offline, capture)
++    };
++    let readiness = match started {
+         Ok(readiness) => readiness,
+         Err(err) => {
+             warn!("Session did not start: {err:#}");
+@@ -491,7 +566,17 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
+         let shared = Arc::clone(&shared);
+         std::thread::Builder::new()
+             .name("voice-session".into())
+-            .spawn(move || run_worker(app, id, received, post_process, cancel_generation, shared))
++            .spawn(move || {
++                run_worker(
++                    app,
++                    id,
++                    received,
++                    post_process,
++                    voice,
++                    cancel_generation,
++                    shared,
++                )
++            })
+     };
+     let worker = match worker {
+         Ok(worker) => worker,
+@@ -506,7 +591,13 @@ pub fn start(app: &AppHandle, binding_id: &str, post_process: bool) {
+         }
+     };
+ 
+-    spawn_safety_timer(app, id, settings.session_safety_timeout_s, &shared);
++    let timeout_s = if voice {
++        let standby_idle_s = voice_rules_file::config(app).standby_session_idle_timeout_s;
++        idle_timeout_s(true, settings.session_safety_timeout_s, standby_idle_s)
++    } else {
++        settings.session_safety_timeout_s
++    };
++    spawn_safety_timer(app, id, timeout_s, &shared);
+     *live() = Some(LiveSession {
+         id,
+         binding_id: binding_id.to_string(),
+@@ -555,6 +646,7 @@ fn run_worker(
+     id: u64,
+     received: mpsc::Receiver<Segment>,
+     post_process: bool,
++    voice: bool,
+     cancel_generation: u64,
+     shared: Arc<Shared>,
+ ) {
+@@ -585,6 +677,7 @@ fn run_worker(
+         let delivery = SessionDelivery {
+             onset_window: segment.onset,
+             focus_guard: settings.session_focus_guard && cfg!(target_os = "windows"),
++            may_submit: !voice || may_submit(voice, &voice_rules_file::config(&app)),
+             last: state.last.clone(),
+             file_tag: format!("s{id}-{delivered}"),
+             report,
+@@ -640,6 +733,11 @@ pub fn is_live(id: u64) -> bool {
+     live().as_ref().is_some_and(|session| session.id == id)
+ }
+ 
++/// Whether a session is live.
++pub fn is_running() -> bool {
++    live().is_some()
++}
++
+ /// Ends the live session, if there is one, as the `Stop` effect: the
+ /// microphone goes off now with the end beep, and the words already said
+ /// are still pasted, in order, before the pipeline is finished (owner
+@@ -783,6 +881,7 @@ mod tests {
+         SessionDelivery {
+             onset_window: onset,
+             focus_guard,
++            may_submit: true,
+             last,
+             file_tag: "s1-1".into(),
+             report: mpsc::channel().0,
+@@ -1192,6 +1291,109 @@ mod tests {
+         assert!(!state.take_arm(true, Some(t0)));
+     }
+ 
++    // handy-voice standby: sessions started by voice.
++
++    /// One utterance of a voice-started session, with this rules file.
++    fn voice_delivery(config: &voice_rules::Config) -> SessionDelivery {
++        SessionDelivery {
++            may_submit: may_submit(true, config),
++            ..delivery(true, A, None)
++        }
++    }
++
++    #[test]
++    fn a_voice_session_pastes_but_never_submits() {
++        let config = voice_rules::Config::default();
++        let d = voice_delivery(&config);
++        for text in ["Sounds good send", "Send.", "Hello there."] {
++            let (pasted, submit, control) = d.apply_rules(true, text.into(), &config);
++            assert_eq!((pasted.as_str(), submit, control), (text, false, None));
++        }
++        // Not through Handy's own auto-submit either.
++        let settings = AppSettings {
++            auto_submit: true,
++            ..get_default_settings()
++        };
++        for force_submit in [false, true] {
++            let pasted = d.pasted_text("Hi.".into(), A, force_submit, &settings);
++            assert!(!pasted.submitted);
++            assert!(pasted.text.starts_with("Hi."), "still pasted");
++        }
++        // "Stop listening" ends it as always.
++        assert_eq!(
++            d.apply_rules(true, "Thanks. Stop listening.".into(), &config),
++            ("Thanks.".into(), false, Some(Control::StopListening))
++        );
++    }
++
++    #[test]
++    fn jarvis_send_in_a_voice_session_submits_nothing() {
++        let config = Arc::new(voice_rules::Config::default());
++        // After a wake phrase or an arm it is no command, and it is swallowed
++        // before any paste.
++        for (text, armed) in [("Jarvis send", false), ("Send.", true)] {
++            let command =
++                jarvis_exec::command_in(true, text, || Arc::clone(&config), true, armed).unwrap();
++            assert_eq!(command.step, jarvis_exec::JarvisStep::Swallow, "{text}");
++        }
++    }
++
++    #[test]
++    fn send_works_as_usual_when_allowed_or_in_a_hotkey_session() {
++        let off = voice_rules::Config::default();
++        let on = voice_rules::Config {
++            standby_session_send: true,
++            ..voice_rules::Config::default()
++        };
++        let settings = AppSettings {
++            auto_submit: true,
++            ..get_default_settings()
++        };
++        let hotkey = SessionDelivery {
++            may_submit: may_submit(false, &off),
++            ..delivery(true, A, None)
++        };
++        for d in [voice_delivery(&on), hotkey] {
++            assert_eq!(
++                d.apply_rules(true, "Sounds good send".into(), &on),
++                ("Sounds good".into(), true, None)
++            );
++            assert!(d.pasted_text("Hi.".into(), A, false, &settings).submitted);
++        }
++    }
++
++    #[test]
++    fn the_idle_timeout_is_for_voice_sessions_only() {
++        let default = voice_rules::Config::default().standby_session_idle_timeout_s;
++        assert_eq!(default, 300);
++        assert_eq!(idle_timeout_s(true, 0, default), 300);
++        assert_eq!(idle_timeout_s(true, 120, default), 120, "the shorter one");
++        assert_eq!(idle_timeout_s(true, 900, default), 300);
++        assert_eq!(idle_timeout_s(true, 900, 0), 900);
++        assert_eq!(idle_timeout_s(true, 0, 0), 0, "off");
++        for safety in [0, 120, 900] {
++            assert_eq!(idle_timeout_s(false, safety, default), safety);
++        }
++    }
++
++    #[test]
++    fn speech_restarts_the_idle_timeout_of_a_voice_session() {
++        let timeout = idle_timeout_s(true, 0, 300);
++        let s = Duration::from_secs;
++        let shared = Shared::new();
++        let started = shared.last_speech();
++        assert!(!safety_timeout_due(timeout, started, started + s(299)));
++        assert!(safety_timeout_due(timeout, started, started + s(300)));
++        std::thread::sleep(Duration::from_millis(5));
++        shared.heard_speech();
++        let spoke = shared.last_speech();
++        assert!(!safety_timeout_due(timeout, spoke, started + s(300)));
++        assert!(safety_timeout_due(timeout, spoke, spoke + s(300)));
++        // A hotkey session of any length goes on.
++        let hotkey = idle_timeout_s(false, 0, 300);
++        assert!(!safety_timeout_due(hotkey, started, started + s(100_000)));
++    }
++
+     #[test]
+     fn safety_timeout_off_never_fires() {
+         let t0 = Instant::now();
+diff --git a/src-tauri/src/standby.rs b/src-tauri/src/standby.rs
+index e0e9dbee..f226257c 100644
+--- a/src-tauri/src/standby.rs
++++ b/src-tauri/src/standby.rs
+@@ -14,6 +14,7 @@
+ use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
+ use crate::audio_toolkit::segmenter::{Cut, SegmenterConfig};
+ use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, PoisonError};
+ use std::time::{Duration, Instant, SystemTime};
+ use voice_rules::{Action, Config, StandbyParse};
+ 
+@@ -241,8 +242,26 @@ pub(crate) trait StandbyHost {
+     fn hide_indicator(&mut self);
+     /// Opens the microphone for standby. False when that fails.
+     fn start_listening(&mut self) -> bool;
+-    /// Closes standby's capture. Harmless when a recording already took over.
++    /// Standby no longer listens: whatever it still has queued is void. Called
++    /// on every way out. After a takeover the recording has the microphone, and
++    /// its stream must stay open; otherwise [`Self::release`] follows.
+     fn stop_listening(&mut self);
++    /// Standby is paused or off: closes the microphone (a recording that has
++    /// it closes it at its end) and no longer keeps the model loaded.
++    /// `unload`: the model may be unloaded right away, as nothing is using it.
++    fn release(&mut self, unload: bool) {
++        let _ = unload;
++    }
++    /// Whether standby's capture really runs. A recording that took the
++    /// microphone and then failed to start leaves none.
++    fn is_listening(&mut self) -> bool {
++        true
++    }
++    /// Whether [`Self::start_listening`] failed only because a recording just
++    /// took the microphone.
++    fn recording_has_microphone(&mut self) -> bool {
++        false
++    }
+     fn play(&mut self, sound: StandbySound);
+     fn log(&mut self, code: &'static str);
+ }
+@@ -256,6 +275,8 @@ pub(crate) struct StandbyController {
+     pauses: PauseSet,
+     owner: Option<Owner>,
+     listening: bool,
++    /// It has the model and the stream, also while a recording uses them.
++    holds: bool,
+     /// The last state logged.
+     logged: StandbyState,
+ }
+@@ -267,6 +288,7 @@ impl StandbyController {
+             pauses: PauseSet::default(),
+             owner: None,
+             listening: false,
++            holds: false,
+             logged: StandbyState::Off,
+         }
+     }
+@@ -282,7 +304,7 @@ impl StandbyController {
+     }
+ 
+     /// Turns standby on. Without a loaded model or an indicator it stays off.
+-    pub(crate) fn enable(&mut self, host: &mut impl StandbyHost, model_loaded: bool) {
++    pub(crate) fn enable(&mut self, host: &mut (impl StandbyHost + ?Sized), model_loaded: bool) {
+         if self.on {
+             return;
+         }
+@@ -295,25 +317,39 @@ impl StandbyController {
+         self.settle(host, true);
+     }
+ 
+-    pub(crate) fn disable(&mut self, host: &mut impl StandbyHost) {
++    pub(crate) fn disable(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         self.on = false;
+         self.settle(host, false);
+     }
+ 
+     /// A recording or session starts, by hotkey or by voice.
+-    pub(crate) fn recording_started(&mut self, owner: Owner, host: &mut impl StandbyHost) {
++    pub(crate) fn recording_started(
++        &mut self,
++        owner: Owner,
++        host: &mut (impl StandbyHost + ?Sized),
++    ) {
+         self.owner = Some(owner);
+         self.settle(host, false);
+     }
+ 
++    /// A recording or session wanted to start and did not. If it had already
++    /// taken the microphone, standby must not go on believing that it
++    /// listens: it starts again, or pauses if the microphone is broken.
++    pub(crate) fn start_failed(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        if self.listening && !host.is_listening() {
++            self.recording_started(Owner::Recording, host);
++            self.coordinator_idle(host);
++        }
++    }
++
+     /// Nothing is recording or processing any more. Harmless to repeat.
+-    pub(crate) fn coordinator_idle(&mut self, host: &mut impl StandbyHost) {
++    pub(crate) fn coordinator_idle(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         self.owner = None;
+         self.settle(host, false);
+     }
+ 
+     /// The user pauses, by voice or from the tray.
+-    pub(crate) fn pause(&mut self, reason: PauseReason, host: &mut impl StandbyHost) {
++    pub(crate) fn pause(&mut self, reason: PauseReason, host: &mut (impl StandbyHost + ?Sized)) {
+         if !self.on {
+             return;
+         }
+@@ -326,7 +362,11 @@ impl StandbyController {
+     }
+ 
+     /// The supervisor's current reasons. The user's own pauses stay.
+-    pub(crate) fn set_auto_pauses(&mut self, reasons: PauseSet, host: &mut impl StandbyHost) {
++    pub(crate) fn set_auto_pauses(
++        &mut self,
++        reasons: PauseSet,
++        host: &mut (impl StandbyHost + ?Sized),
++    ) {
+         if !self.on {
+             return;
+         }
+@@ -349,7 +389,7 @@ impl StandbyController {
+ 
+     /// The user resumes from the tray. It also retries a failed microphone
+     /// and ends a `standby_max_hours` pause; the caller restarts that clock.
+-    pub(crate) fn resume(&mut self, host: &mut impl StandbyHost) {
++    pub(crate) fn resume(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         for reason in [
+             PauseReason::Voice,
+             PauseReason::Tray,
+@@ -363,51 +403,72 @@ impl StandbyController {
+ 
+     /// Opens or closes the microphone to match the state. `announce`: play
+     /// the on tone if standby starts listening.
+-    fn settle(&mut self, host: &mut impl StandbyHost, announce: bool) {
++    fn settle(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) {
+         if self.apply(host, announce) {
+             host.play(StandbySound::Off);
+         }
+         self.log_state(host);
+     }
+ 
+-    fn settle_after_error(&mut self, host: &mut impl StandbyHost) {
++    fn settle_after_error(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         self.apply(host, true);
+         self.log_state(host);
+     }
+ 
+     /// Returns whether the microphone failed to open.
+-    fn apply(&mut self, host: &mut impl StandbyHost, announce: bool) -> bool {
++    fn apply(&mut self, host: &mut (impl StandbyHost + ?Sized), announce: bool) -> bool {
+         let wanted = self.state() == StandbyState::Standby;
+-        if wanted == self.listening {
+-            return false;
+-        }
+-        if !wanted {
++        if self.listening && !wanted {
+             host.stop_listening();
+             self.listening = false;
++            // Before the indicator hides, so the microphone closes first.
++            self.release_unless_active(host);
+             host.hide_indicator();
+             return false;
+         }
++        // Paused or turned off while a recording has the microphone.
++        self.release_unless_active(host);
++        if wanted == self.listening {
++            return false;
++        }
+         if !host.show_indicator() {
+             // Never listen without a visible sign.
+             self.on = false;
++            self.release_unless_active(host);
+             host.log("refused reason=no_indicator");
+             return false;
+         }
+         if !host.start_listening() {
+             host.hide_indicator();
++            if host.recording_has_microphone() {
++                // Its start is about to be reported; standby is back after it.
++                return false;
++            }
+             self.pauses.insert(PauseReason::MicError);
++            self.release_unless_active(host);
+             return true;
+         }
+         self.listening = true;
++        self.holds = true;
+         if announce {
+             host.play(StandbySound::On);
+         }
+         false
+     }
+ 
++    /// Gives up the microphone and the model once standby is paused or off. A
++    /// recording alone changes nothing: standby wants both right after it.
++    fn release_unless_active(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
++        let active = self.on && self.pauses.is_empty();
++        if self.holds && !active {
++            self.holds = false;
++            host.release(self.owner.is_none());
++        }
++    }
++
+     /// Logs a change to standby, paused or off. Recordings and sessions have
+     /// their own lines.
+-    fn log_state(&mut self, host: &mut impl StandbyHost) {
++    fn log_state(&mut self, host: &mut (impl StandbyHost + ?Sized)) {
+         let state = self.state();
+         if state == self.logged {
+             return;
+@@ -422,6 +483,52 @@ impl StandbyController {
+     }
+ }
+ 
++// ---- the running standby, if there is one
++
++/// The controller and what it controls, while standby is on.
++struct Running {
++    controller: StandbyController,
++    host: Box<dyn StandbyHost + Send>,
++}
++
++/// Holds the [`Running`] standby; empty while standby is off, and then every
++/// call below does nothing.
++struct Slot(Mutex<Option<Running>>);
++
++static STANDBY: Slot = Slot(Mutex::new(None));
++
++impl Slot {
++    /// Runs `f` on the running standby. Forgets it once it is off.
++    fn with(&self, f: impl FnOnce(&mut StandbyController, &mut dyn StandbyHost)) {
++        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        let Some(running) = slot.as_mut() else {
++            return;
++        };
++        f(&mut running.controller, running.host.as_mut());
++        if running.controller.state() == StandbyState::Off {
++            *slot = None;
++        }
++    }
++
++    fn start_result(&self, started: bool, session: bool) {
++        self.with(|controller, host| match (started, session) {
++            (false, _) => controller.start_failed(host),
++            (true, false) => controller.recording_started(Owner::Recording, host),
++            (true, true) => controller.recording_started(Owner::Session, host),
++        });
++    }
++}
++
++/// The coordinator started a recording or session, or failed to.
++pub(crate) fn start_result(started: bool, session: bool) {
++    STANDBY.start_result(started, session);
++}
++
++/// The coordinator is idle: standby may listen again. Harmless to repeat.
++pub(crate) fn resume_if_enabled() {
++    STANDBY.with(|controller, host| controller.coordinator_idle(host));
++}
++
+ // ---- which speech is transcribed
+ 
+ /// How standby cuts speech into utterances.
+@@ -786,6 +893,11 @@ mod tests {
+         no_microphone: bool,
+         shown: bool,
+         open: bool,
++        /// A recording took the microphone, then did not start.
++        lost: bool,
++        /// A recording has the microphone.
++        taken: bool,
++        released: Vec<bool>,
+         calls: Vec<&'static str>,
+         sounds: Vec<StandbySound>,
+         log: Vec<&'static str>,
+@@ -806,9 +918,20 @@ mod tests {
+             assert!(self.shown, "opened without the indicator");
+             assert!(!self.open, "opened twice");
+             self.calls.push("open");
+-            self.open = !self.no_microphone;
++            self.open = !self.no_microphone && !self.taken;
++            self.lost = false;
+             self.open
+         }
++        fn release(&mut self, unload: bool) {
++            assert!(!self.open, "still listening");
++            self.released.push(unload);
++        }
++        fn is_listening(&mut self) -> bool {
++            self.open && !self.lost
++        }
++        fn recording_has_microphone(&mut self) -> bool {
++            self.taken
++        }
+         fn stop_listening(&mut self) {
+             self.calls.push("close");
+             self.open = false;
+@@ -1047,6 +1170,176 @@ mod tests {
+         assert_eq!(c.state(), StandbyState::Standby);
+     }
+ 
++    // ---- giving the microphone up and getting it back
++
++    #[test]
++    fn a_takeover_keeps_the_stream_and_the_model() {
++        for owner in [Owner::Recording, Owner::Session] {
++            let (mut c, mut host) = listening();
++            c.recording_started(owner, &mut host);
++            c.coordinator_idle(&mut host);
++            assert_eq!(c.state(), StandbyState::Standby);
++            assert!(host.released.is_empty(), "{owner:?}");
++        }
++    }
++
++    #[test]
++    fn pausing_or_turning_off_releases_both_once() {
++        let actions: [fn(&mut StandbyController, &mut FakeHost); 4] = [
++            |c, host| c.pause(Voice, host),
++            |c, host| c.pause(Tray, host),
++            |c, host| c.set_auto_pauses(set(&[Locked]), host),
++            |c, host| c.disable(host),
++        ];
++        for act in actions {
++            let (mut c, mut host) = listening();
++            act(&mut c, &mut host);
++            act(&mut c, &mut host);
++            assert_eq!(host.released, [true]);
++            // During a recording too, but then the model is in use.
++            for owner in [Owner::Recording, Owner::Session] {
++                let (mut c, mut host) = listening();
++                c.recording_started(owner, &mut host);
++                act(&mut c, &mut host);
++                assert_eq!(host.released, [false]);
++                c.coordinator_idle(&mut host);
++                assert_eq!(host.released, [false]);
++                assert!(!host.open);
++            }
++        }
++    }
++
++    #[test]
++    fn a_takeover_that_fails_is_noticed() {
++        // It had taken the microphone: standby opens it again, silently.
++        let (mut c, mut host) = listening();
++        host.lost = true;
++        c.start_failed(&mut host);
++        assert_eq!(c.state(), StandbyState::Standby);
++        assert_eq!(host.calls, ["close", "hide", "show", "open"]);
++        assert!(host.is_listening() && host.sounds.is_empty());
++
++        // The microphone is broken: paused, not deaf.
++        let (mut c, mut host) = listening();
++        host.lost = true;
++        host.no_microphone = true;
++        c.start_failed(&mut host);
++        assert_eq!(c.state(), paused(&[MicError]));
++        assert!(!host.shown);
++        assert_eq!(host.sounds(), [StandbySound::Off]);
++        assert_eq!(host.released, [true]);
++
++        // It never got that far (no model): standby just goes on.
++        let (mut c, mut host) = listening();
++        c.start_failed(&mut host);
++        assert_eq!(c.state(), StandbyState::Standby);
++        assert!(host.calls.is_empty());
++    }
++
++    #[test]
++    fn a_recording_that_wins_the_race_for_the_microphone_is_no_error() {
++        let (mut c, mut host) = listening();
++        c.pause(Tray, &mut host);
++        host.sounds();
++        host.taken = true;
++        c.resume(&mut host);
++        assert!(host.sounds.is_empty() && !host.shown);
++        c.recording_started(Owner::Recording, &mut host);
++        assert_eq!(c.state(), StandbyState::Busy);
++        host.taken = false;
++        c.coordinator_idle(&mut host);
++        assert_eq!(c.state(), StandbyState::Standby);
++        assert!(host.open && host.shown);
++    }
++
++    /// A host the test can still look at once the slot has it.
++    #[derive(Clone, Default)]
++    struct SharedHost(std::sync::Arc<Mutex<FakeHost>>);
++
++    impl SharedHost {
++        fn get(&self) -> std::sync::MutexGuard<'_, FakeHost> {
++            self.0.lock().unwrap()
++        }
++    }
++
++    impl StandbyHost for SharedHost {
++        fn show_indicator(&mut self) -> bool {
++            self.get().show_indicator()
++        }
++        fn hide_indicator(&mut self) {
++            self.get().hide_indicator();
++        }
++        fn start_listening(&mut self) -> bool {
++            self.get().start_listening()
++        }
++        fn stop_listening(&mut self) {
++            self.get().stop_listening();
++        }
++        fn release(&mut self, unload: bool) {
++            self.get().release(unload);
++        }
++        fn is_listening(&mut self) -> bool {
++            self.get().is_listening()
++        }
++        fn recording_has_microphone(&mut self) -> bool {
++            self.get().recording_has_microphone()
++        }
++        fn play(&mut self, sound: StandbySound) {
++            self.get().play(sound);
++        }
++        fn log(&mut self, code: &'static str) {
++            self.get().log(code);
++        }
++    }
++
++    /// A slot with standby listening, as the coordinator's hooks find it.
++    fn running() -> (Slot, SharedHost) {
++        let host = SharedHost::default();
++        let mut controller = StandbyController::new();
++        controller.enable(&mut *host.get(), true);
++        host.get().calls.clear();
++        let running = Running {
++            controller,
++            host: Box::new(host.clone()),
++        };
++        (Slot(Mutex::new(Some(running))), host)
++    }
++
++    #[test]
++    fn the_coordinator_hooks_follow_a_recording() {
++        let (slot, host) = running();
++        let idle = || slot.with(|c, host| c.coordinator_idle(host));
++        idle();
++        assert!(host.get().calls.is_empty(), "already listening");
++        for session in [false, true] {
++            slot.start_result(true, session);
++            assert!(!host.get().open);
++            idle();
++            idle();
++            let calls = std::mem::take(&mut host.get().calls);
++            assert_eq!(calls, ["close", "hide", "show", "open"]);
++        }
++        // Not started, after the takeover: told all the same.
++        host.get().lost = true;
++        slot.start_result(false, false);
++        assert!(host.get().is_listening());
++    }
++
++    #[test]
++    fn the_coordinator_hooks_do_nothing_while_standby_is_off() {
++        let empty = Slot(Mutex::new(None));
++        empty.start_result(true, true);
++        empty.start_result(false, false);
++        empty.with(|_, _| panic!("nothing runs"));
++        assert!(STANDBY.0.lock().unwrap().is_none(), "nothing starts it");
++
++        let (slot, host) = running();
++        slot.with(|c, host| c.disable(host));
++        assert!(slot.0.lock().unwrap().is_none());
++        slot.with(|_, _| panic!("off"));
++        assert!(!host.get().open);
++    }
++
+     #[test]
+     fn the_state_log_has_one_line_per_reason() {
+         let (mut c, mut host) = listening();
+diff --git a/src-tauri/src/transcription_coordinator.rs b/src-tauri/src/transcription_coordinator.rs
+index cc09fa0b..a8aa4773 100644
+--- a/src-tauri/src/transcription_coordinator.rs
++++ b/src-tauri/src/transcription_coordinator.rs
+@@ -1,6 +1,7 @@
+ use crate::actions::ACTION_MAP;
+ use crate::managers::audio::AudioRecordingManager;
+ use crate::settings::ShortcutActivation;
++use crate::standby;
+ use log::{debug, error, warn};
+ use serde::{Deserialize, Serialize};
+ use specta::Type;
+@@ -15,6 +16,10 @@ const DEBOUNCE: Duration = Duration::from_millis(30);
+ const RELEASE_GRACE: Duration = Duration::from_millis(50);
+ /// The "hotkey" a session's own end request reports to the stop action.
+ const END_SESSION_SOURCE: &str = "end-session";
++/// handy-voice: what a start by voice from standby reports as its "hotkey".
++const VOICE_SOURCE: &str = "voice";
++/// handy-voice: the binding a voice start records under (no post-processing).
++const VOICE_BINDING: &str = "transcribe";
+ 
+ /// Recording phase events for windows that follow along (onboarding's Try it).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+@@ -199,6 +204,8 @@ enum Effect {
+     Start {
+         binding_id: String,
+         hotkey_string: String,
++        /// handy-voice: "Hey Jarvis" from standby: always a session.
++        voice: bool,
+     },
+     Stop {
+         binding_id: String,
+@@ -219,6 +226,8 @@ enum Command {
+     EndSession {
+         session: u64,
+     },
++    /// handy-voice: standby heard a start phrase ("Hey Jarvis").
++    VoiceStart,
+ }
+ 
+ /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
+@@ -294,6 +303,12 @@ impl CoordinatorState {
+             || self.pending_press.as_ref().is_some_and(|p| p.locked)
+     }
+ 
++    /// handy-voice: nothing is recording, processing or about to start, so
++    /// standby may have the microphone.
++    fn is_settled(&self) -> bool {
++        self.stage == Stage::Idle && self.pending_press.is_none()
++    }
++
+     /// A recording is running and outlives its key (a tap, or toggle mode).
+     fn is_recording_locked(&self) -> bool {
+         matches!(self.stage, Stage::Recording(_)) && self.hold.as_ref().is_some_and(|h| h.locked)
+@@ -403,6 +418,7 @@ impl CoordinatorState {
+                         input.hotkey_string,
+                         now,
+                         locked,
++                        false,
+                     ));
+                 }
+                 Stage::Recording(id) if id == &input.binding_id => {
+@@ -539,6 +555,29 @@ impl CoordinatorState {
+         Some(self.begin_processing(binding_id, END_SESSION_SOURCE.to_string()))
+     }
+ 
++    /// handy-voice: a start phrase heard in standby. Starts a session, which
++    /// is a locked recording whatever the activation mode. Standby only
++    /// listens while nothing else runs, so in any other stage a press came
++    /// first and wins.
++    fn on_voice_start(&mut self, now: Instant) -> Option<Effect> {
++        let ignored = match self.stage {
++            Stage::Idle => None,
++            Stage::Recording(_) => Some("voice_start ignored stage=recording"),
++            Stage::Processing => Some("voice_start ignored stage=processing"),
++        };
++        if let Some(code) = ignored {
++            standby::standby_log(code, &[]);
++            return None;
++        }
++        Some(self.begin_recording(
++            VOICE_BINDING.to_string(),
++            VOICE_SOURCE.to_string(),
++            now,
++            true,
++            true,
++        ))
++    }
++
+     fn on_processing_finished(&mut self) -> Option<Effect> {
+         self.stage = Stage::Idle;
+         self.hold = None;
+@@ -552,6 +591,7 @@ impl CoordinatorState {
+             pending.hotkey_string,
+             pending.pressed_at,
+             pending.locked,
++            false,
+         ))
+     }
+ 
+@@ -573,12 +613,14 @@ impl CoordinatorState {
+         hotkey_string: String,
+         pressed_at: Instant,
+         locked: bool,
++        voice: bool,
+     ) -> Effect {
+         self.stage = Stage::Recording(binding_id.clone());
+         self.hold = Some(Hold { pressed_at, locked });
+         Effect::Start {
+             binding_id,
+             hotkey_string,
++            voice,
+         }
+     }
+ 
+@@ -625,6 +667,7 @@ impl TranscriptionCoordinator {
+                                 if !was_locked && state.is_recording_locked() {
+                                     emit_recording_phase(&app, RecordingPhase::Locked);
+                                 }
++                                resume_standby(&state);
+                                 continue;
+                             }
+                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+@@ -673,10 +716,16 @@ impl TranscriptionCoordinator {
+                                 run_effect(&app, &mut state, effect);
+                             }
+                         }
++                        Command::VoiceStart => {
++                            if let Some(effect) = state.on_voice_start(Instant::now()) {
++                                run_effect(&app, &mut state, effect);
++                            }
++                        }
+                     }
+                     if !was_locked && state.is_recording_locked() {
+                         emit_recording_phase(&app, RecordingPhase::Locked);
+                     }
++                    resume_standby(&state);
+                 }
+                 debug!("Transcription coordinator exited");
+             }));
+@@ -766,6 +815,14 @@ impl TranscriptionCoordinator {
+         }
+     }
+ 
++    /// handy-voice: ask to start a hands-free session, for a start phrase
++    /// heard in standby.
++    pub fn notify_voice_start(&self) {
++        if self.tx.send(Command::VoiceStart).is_err() {
++            warn!("Transcription coordinator channel closed");
++        }
++    }
++
+     pub fn notify_processing_finished(&self) {
+         if self.tx.send(Command::ProcessingFinished).is_err() {
+             warn!("Transcription coordinator channel closed");
+@@ -773,14 +830,30 @@ impl TranscriptionCoordinator {
+     }
+ }
+ 
++/// handy-voice: the idle hook. Standby gives the microphone up to every
++/// recording and gets it back here, on this thread, once the pipeline has
++/// drained. Called after every command; it does nothing without standby or
++/// when standby already listens.
++fn resume_standby(state: &CoordinatorState) {
++    if state.is_settled() {
++        standby::resume_if_enabled();
++    }
++}
++
+ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
+     match effect {
+         Effect::Start {
+             binding_id,
+             hotkey_string,
++            voice,
+         } => {
+-            let started = start(app, &binding_id, &hotkey_string);
++            let started = if voice {
++                start_by_voice(app, &binding_id)
++            } else {
++                start(app, &binding_id, &hotkey_string)
++            };
+             state.on_start_result(&binding_id, started);
++            standby::start_result(started, crate::session::is_running());
+             if started {
+                 emit_recording_phase(app, RecordingPhase::Started);
+             }
+@@ -803,15 +876,34 @@ fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
+         return false;
+     };
+     action.start(app, binding_id, hotkey_string);
+-    let recording = app
+-        .try_state::<Arc<AudioRecordingManager>>()
+-        .is_some_and(|a| a.is_recording());
++    let recording = is_recording(app);
+     if !recording {
+         debug!("Start for '{binding_id}' did not begin recording; staying idle");
+     }
+     recording
+ }
+ 
++/// handy-voice: like [`start`], for a start phrase heard in standby. It always
++/// starts a session, so it does not go through `ACTION_MAP`.
++fn start_by_voice(app: &AppHandle, binding_id: &str) -> bool {
++    crate::session::start_voice(app, binding_id);
++    let started = is_recording(app);
++    standby::standby_log(
++        if started {
++            "wake result=session_started"
++        } else {
++            "wake result=failed"
++        },
++        &[],
++    );
++    started
++}
++
++fn is_recording(app: &AppHandle) -> bool {
++    app.try_state::<Arc<AudioRecordingManager>>()
++        .is_some_and(|a| a.is_recording())
++}
++
+ fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str) {
+     let Some(action) = ACTION_MAP.get(binding_id) else {
+         warn!("No action in ACTION_MAP for '{binding_id}'");
+@@ -1722,6 +1814,113 @@ mod tests {
+         ));
+     }
+ 
++    // handy-voice standby: a start by voice.
++
++    fn voice_session_started(t0: Instant) -> CoordinatorState {
++        let mut state = CoordinatorState::new();
++        assert_eq!(
++            state.on_voice_start(t0),
++            Some(Effect::Start {
++                binding_id: "transcribe".to_string(),
++                hotkey_string: "voice".to_string(),
++                voice: true,
++            })
++        );
++        state
++    }
++
++    #[test]
++    fn a_voice_start_when_idle_is_a_locked_recording() {
++        let mut state = voice_session_started(Instant::now());
++        assert!(state.is_recording_locked());
++        assert!(!state.is_settled());
++        // "Stop listening" and the idle timeout end it like any session.
++        assert!(matches!(state.on_end_session(), Some(Effect::Stop { .. })));
++        assert_eq!(state.stage, Stage::Processing);
++    }
++
++    #[test]
++    fn a_hotkey_start_is_not_a_voice_start() {
++        let mut state = CoordinatorState::new();
++        assert!(matches!(
++            state.on_input(input(ShortcutActivation::Toggle, true), Instant::now()),
++            Some(Effect::Start { voice: false, .. })
++        ));
++    }
++
++    #[test]
++    fn a_voice_start_is_refused_while_anything_runs() {
++        use ShortcutActivation::{PushToTalk, Toggle};
++        let t0 = Instant::now();
++        let mut dictation = CoordinatorState::new();
++        dictation.on_input(input(PushToTalk, true), t0);
++        let mut processing = session_started(t0);
++        processing.on_input(input(Toggle, true), t0 + ms(5_000));
++        for (mut state, what) in [
++            (dictation, "a held dictation"),
++            (session_started(t0), "a hotkey session"),
++            (voice_session_started(t0), "a voice session"),
++            (processing, "processing"),
++        ] {
++            let before = format!("{:?}", state.stage);
++            let locked = state.is_recording_locked();
++            assert!(state.on_voice_start(t0 + ms(6_000)).is_none(), "{what}");
++            assert_eq!(format!("{:?}", state.stage), before, "{what}");
++            assert_eq!(state.is_recording_locked(), locked, "{what}");
++            assert!(!state.is_settled(), "{what}");
++        }
++    }
++
++    #[test]
++    fn a_hotkey_press_ends_a_voice_session_in_every_mode() {
++        use ShortcutActivation::{HoldOrToggle, PushToTalk, Toggle};
++        for mode in [PushToTalk, Toggle, HoldOrToggle] {
++            let t0 = Instant::now();
++            let mut state = voice_session_started(t0);
++            assert!(matches!(
++                state.on_input(input(mode, true), t0 + ms(5_000)),
++                Some(Effect::Stop { .. })
++            ));
++            // Letting the key go again starts and stops nothing.
++            assert!(state.on_input(input(mode, false), t0 + ms(5_100)).is_none());
++            assert!(state.on_grace_expired().is_none());
++            assert!(state.on_processing_finished().is_none(), "{mode:?}");
++            assert!(state.is_settled());
++        }
++    }
++
++    #[test]
++    fn a_voice_start_that_fails_is_rolled_back() {
++        let t0 = Instant::now();
++        let mut state = voice_session_started(t0);
++        state.on_start_result(VOICE_BINDING, false);
++        assert!(state.is_settled());
++        assert!(state.on_voice_start(t0 + ms(1_000)).is_some(), "again");
++    }
++
++    /// The idle hook runs when the pipeline is free again, not while a
++    /// remembered press is about to start the next recording.
++    #[test]
++    fn standby_gets_the_microphone_back_once_per_return_to_idle() {
++        let mode = ShortcutActivation::Toggle;
++        let t0 = Instant::now();
++        let mut state = CoordinatorState::new();
++        let mut settled = vec![state.is_settled()];
++        state.on_input(input(mode, true), t0);
++        settled.push(state.is_settled());
++        state.on_input(input(mode, true), t0 + ms(1_000));
++        settled.push(state.is_settled());
++        state.on_input(input(mode, true), t0 + ms(1_500));
++        settled.push(state.is_settled());
++        assert!(state.on_processing_finished().is_some());
++        settled.push(state.is_settled());
++        state.on_input(input(mode, true), t0 + ms(3_000));
++        settled.push(state.is_settled());
++        assert!(state.on_processing_finished().is_none());
++        settled.push(state.is_settled());
++        assert_eq!(settled, [true, false, false, false, false, false, true]);
++    }
++
+     /// Push-to-talk: even a very short press stops on release — there is no
+     /// tap-to-lock in this mode (hold threshold of zero).
+     #[test]
+-- 
+2.48.1.windows.1
+

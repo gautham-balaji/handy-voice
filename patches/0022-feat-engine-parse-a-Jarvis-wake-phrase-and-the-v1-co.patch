@@ -1,7 +1,7 @@
 From e787b181637417e3de2dfc572e56613766455d6a Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 23:43:11 +0530
-Subject: [PATCH 22/31] feat(engine): parse a Jarvis wake phrase and the v1
+Subject: [PATCH 22/53] feat(engine): parse a Jarvis wake phrase and the v1
  command table
 
 Add parse_command, separate from process(): a wake phrase at the start of the utterance followed by one exact command phrase or press-word and key name gives an action; a bare wake phrase arms the next utterance; up to jarvis_swallow_max_words unmatched words are swallowed and longer remainders stay dictation. Matching is exact on normalized words. The Jarvis settings are new Config fields with the design's defaults.

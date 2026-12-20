@@ -1,7 +1,7 @@
 From 193387265e11e56c8f1f583181142cfac3774077 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 22:44:05 +0530
-Subject: [PATCH 02/31] feat: let a single paste request a submit
+Subject: [PATCH 02/53] feat: let a single paste request a submit
 
 Enter-after-paste was only the global auto_submit setting, so a caller
 couldn't submit one transcript without submitting all of them. Add

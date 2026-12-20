@@ -1,7 +1,7 @@
 From 51bf9b80e111c09b8d47c93a2e8cd3db599b0ea8 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:29:08 +0530
-Subject: [PATCH 07/31] refactor: extract deliver_capture from the transcribe
+Subject: [PATCH 07/53] refactor: extract deliver_capture from the transcribe
  stop path
 
 Moves everything after the recording stops (WAV save, transcription,

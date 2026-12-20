@@ -1,7 +1,7 @@
 From 5f5190fbb9d6e3f513939f983c5812a12a8eef3d Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:26:31 +0530
-Subject: [PATCH 06/31] feat: segmenting mode for the capture sink
+Subject: [PATCH 06/53] feat: segmenting mode for the capture sink
 
 with_segments() runs the segmenter on every VAD decision and, on a cut,
 moves the collected samples out as a numbered Segment on a channel. The

@@ -1,0 +1,72 @@
+From 91abf5ade1474c0d9371cd82b53a7d01e455ac15 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:33:36 +0530
+Subject: [PATCH 35/53] fix: lengthen the Jarvis arm beep so it is audible
+
+---
+ src-tauri/src/jarvis_exec.rs         | 4 ++--
+ voice/README.md                      | 2 +-
+ voice/docs/design/jarvis-commands.md | 5 +++--
+ 3 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/src-tauri/src/jarvis_exec.rs b/src-tauri/src/jarvis_exec.rs
+index 9e48a311..671fc729 100644
+--- a/src-tauri/src/jarvis_exec.rs
++++ b/src-tauri/src/jarvis_exec.rs
+@@ -641,7 +641,7 @@ pub(crate) enum Beep {
+ /// The arm tone. Some sound schemes give "Default Beep" no sound, so the arm
+ /// beep is a tone instead, whatever the scheme says.
+ const ARM_TONE_HZ: u32 = 880;
+-const ARM_TONE_MS: u32 = 90;
++const ARM_TONE_MS: u32 = 250; // 90 ms was inaudible: a waking audio device clips the start
+ 
+ /// What a `Beep` sounds like.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -1230,7 +1230,7 @@ mod tests {
+             panic!("the arm beep must be a tone");
+         };
+         assert_eq!(hz, 880);
+-        assert!((80..=100).contains(&ms), "{ms} ms");
++        assert!(ms >= 200, "{ms} ms is too short to hear");
+         assert_eq!(beep_sound(Beep::Error), BeepSound::CriticalStop);
+         assert_eq!(beep_sound(Beep::Confirm), BeepSound::Asterisk);
+     }
+diff --git a/voice/README.md b/voice/README.md
+index d3f8d486..7ce809bb 100644
+--- a/voice/README.md
++++ b/voice/README.md
+@@ -100,7 +100,7 @@ of the next utterance. In a session a pause after "Jarvis" therefore still works
+ 
+ **Beeps.** Both play even when Handy's audio feedback is off.
+ 
+-- The **arm beep** is a short tone (880 Hz, 90 ms) that does not depend on your Windows sound scheme.
++- The **arm beep** is a short tone (880 Hz, 250 ms) that does not depend on your Windows sound scheme.
+ - The **error beep** is the Windows "Critical Stop" sound: a command was swallowed, blocked or rate-limited.
+   With the "No sounds" scheme it is silent.
+ 
+diff --git a/voice/docs/design/jarvis-commands.md b/voice/docs/design/jarvis-commands.md
+index 6c105159..cd6a75a2 100644
+--- a/voice/docs/design/jarvis-commands.md
++++ b/voice/docs/design/jarvis-commands.md
+@@ -1,7 +1,7 @@
+ # Design: "Jarvis" voice commands
+ 
+ Status: final design, owner decisions recorded (see [Decisions](#decisions)); no code yet. Based on branch
+-`voice-layer` at `143230f2` (Handy v0.10.3 main plus the voice layer). Citations are `file:line` in this fork:
++`voice-layer` before any Jarvis code (Handy v0.10.3 main plus the voice layer). Citations are `file:line` in this fork:
+ `src-tauri/src/...` for the app and `voice/rules-engine/src/lib.rs` for the engine. Anything marked
+ **Assumption** must be checked during implementation.
+ 
+@@ -460,7 +460,8 @@ None needs a new asset, and all play even when Handy's audio feedback is off.
+ 
+ - `Beep::Error` is the system sound `MB_ICONHAND` ("Critical Stop") through `MessageBeep`: swallowed, blocked,
+   rate-limited or cancelled.
+-- `Beep::Armed` is a short tone, 880 Hz for 90 ms, through Win32 `Beep`: the wake phrase alone.
++- `Beep::Armed` is a short tone, 880 Hz for 250 ms, through Win32 `Beep`: the wake phrase alone. At 90 ms it was
++  inaudible on the owner's laptop, because the audio device clips the start of a sound while it wakes.
+ - `Beep::Confirm` is the system sound `MB_ICONASTERISK` ("Asterisk") through `MessageBeep`, for v1.2.
+ 
+ **Why the arm beep is a tone.** It first used `MB_OK` ("Default Beep"). In the manual test that sound was
+-- 
+2.48.1.windows.1
+

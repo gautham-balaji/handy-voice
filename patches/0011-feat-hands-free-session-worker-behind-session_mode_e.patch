@@ -1,7 +1,7 @@
 From 5f99bee313f097f5237913f8c332cde14dc26622 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 00:58:15 +0530
-Subject: [PATCH 11/31] feat: hands-free session worker behind
+Subject: [PATCH 11/53] feat: hands-free session worker behind
  session_mode_enabled
 
 With session mode on and Toggle activation, a press starts one recording

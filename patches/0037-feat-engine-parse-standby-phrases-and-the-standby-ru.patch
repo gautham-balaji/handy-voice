@@ -1,0 +1,983 @@
+From 2863c57427478acc143b6bb64435af161f74c6a7 Mon Sep 17 00:00:00 2001
+From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 19:06:50 +0530
+Subject: [PATCH 37/53] feat(engine): parse standby phrases and the standby
+ rules-file keys
+
+---
+ voice/docs/RULES-FILE.md            |  89 +++++-
+ voice/rules-engine/src/jarvis.rs    |  24 +-
+ voice/rules-engine/src/lib.rs       |  51 +++-
+ voice/rules-engine/src/standby.rs   | 223 +++++++++++++++
+ voice/rules-engine/tests/rules.rs   |  11 +-
+ voice/rules-engine/tests/standby.rs | 429 ++++++++++++++++++++++++++++
+ 6 files changed, 814 insertions(+), 13 deletions(-)
+ create mode 100644 voice/rules-engine/src/standby.rs
+ create mode 100644 voice/rules-engine/tests/standby.rs
+
+diff --git a/voice/docs/RULES-FILE.md b/voice/docs/RULES-FILE.md
+index a8f3ef39..d300f660 100644
+--- a/voice/docs/RULES-FILE.md
++++ b/voice/docs/RULES-FILE.md
+@@ -15,6 +15,9 @@ Handy checks the file's modification time and size before each utterance and rea
+ change, so edits apply to the next thing you say, with no restart. The file is only used while voice rules
+ (`voice_rules_enabled`), session mode or Jarvis commands are on.
+ 
++The `standby_*` keys are for hands-free standby, which is not finished yet. Handy already reads and checks them,
++so a mistake in one counts (see "Mistakes in the file"), but they change nothing for now.
++
+ ## Complete example (these are the defaults)
+ 
+ Every key is optional: a missing key keeps its default, and unknown keys are ignored. This file behaves exactly
+@@ -74,7 +77,23 @@ like having no file at all.
+   "jarvis_scroll_notches": {"little": 2, "normal": 5, "lot": 15},
+   "jarvis_rate_limit": {"per_minute": 30, "same_action_per_10s": 6, "scroll_per_10s": 10},
+   "jarvis_confirm_timeout_ms": 5000,
+-  "jarvis_confirm_words": ["yes", "confirm", "do it"]
++  "jarvis_confirm_words": ["yes", "confirm", "do it"],
++  "standby_start_phrases": ["hey jarvis", "jarvis start listening", "hey jarvis start listening"],
++  "standby_pause_phrases": ["jarvis stop listening", "hey jarvis stop listening"],
++  "standby_commands": ["scroll_down", "scroll_down_little", "scroll_down_lot", "scroll_up", "scroll_up_little",
++                       "scroll_up_lot", "switch_window", "stop"],
++  "standby_keys": ["up", "down", "left", "right", "page_up", "page_down", "home", "end"],
++  "standby_silence_ms": 800,
++  "standby_min_speech_ms": 300,
++  "standby_max_utterance_ms": 4500,
++  "standby_max_transcriptions_per_min": 20,
++  "standby_backoff_s": 60,
++  "standby_pause_on_battery": false,
++  "standby_pause_when_mic_busy": true,
++  "standby_pause_fullscreen": true,
++  "standby_max_hours": 0,
++  "standby_session_send": false,
++  "standby_session_idle_timeout_s": 300
+ }
+ ```
+ 
+@@ -186,6 +205,67 @@ Turn off the swallowing, so that anything that is not a command is pasted:
+ }
+ ```
+ 
++## Hands-free standby (not finished yet)
++
++In standby, Handy will listen for "Hey Jarvis" while nobody is dictating. The file can change its phrases and
++limits, but it can never turn standby on; that will be a setting in Handy.
++
++How an utterance will be read in standby:
++
++- A `standby_start_phrases` entry ("Hey Jarvis") starts a dictation session, and a `standby_pause_phrases` entry
++  ("Jarvis, stop listening") pauses standby. Each must be the **whole** utterance, apart from one trailing
++  `jarvis_polite_words` entry. As in a wake phrase, the word `jarvis` also matches every `jarvis_name_aliases`
++  entry.
++- "Jarvis" alone arms the next utterance, and "Jarvis, scroll down" runs at once if `standby_commands` allows it.
++  These use the `jarvis_*` words above and need Handy's Jarvis setting to be on.
++- Everything else is discarded: never pasted and never saved.
++
++<!-- prettier-ignore -->
++| Key | Type | Meaning |
++| --- | --- | --- |
++| `standby_start_phrases` | list of strings | Phrases that start a session. An empty list turns voice starts off. |
++| `standby_pause_phrases` | list of strings | Phrases that pause standby. A phrase cannot be in both lists. |
++| `standby_commands` | list of command names | Commands that may run directly in standby, by their `jarvis_commands` names. Inside a session every command still works. |
++| `standby_keys` | list of key names | Keys "Jarvis, press ..." may send directly in standby, by their `jarvis_keys` names. |
++| `standby_silence_ms` | whole number, 500 to 5000 | Silence that ends an utterance in standby. |
++| `standby_min_speech_ms` | whole number, 0 to 1000 | Sounds with less voice than this are ignored (clicks, coughs). |
++| `standby_max_utterance_ms` | whole number, 1000 to 15000 | Longer speech is dropped without being transcribed. Raise it if you add long phrases. |
++| `standby_max_transcriptions_per_min` | whole number, 1 to 60 | The most utterances transcribed in a minute. |
++| `standby_backoff_s` | whole number, 1 to 600 | How long standby ignores speech once that limit is reached. It doubles each time, up to 600. |
++| `standby_pause_on_battery` | true / false | Pause standby while the laptop runs on battery. |
++| `standby_pause_when_mic_busy` | true / false | Pause standby while another app records, such as a call. |
++| `standby_pause_fullscreen` | true / false | Pause standby during fullscreen games and presentations. |
++| `standby_max_hours` | whole number, 0 to 168 | Pause standby after this many hours with no wake; 0 is off. |
++| `standby_session_send` | true / false | Allow Enter after a paste in sessions started by voice: the "send" phrases and Handy's auto-submit setting. |
++| `standby_session_idle_timeout_s` | whole number, 0 to 86400 | End a session started by voice after this long with no speech; 0 is off. |
++
++### Standby example
++
++Also start a session with a bare "start listening", and allow new tabs directly from standby. Lists replace their
++defaults, so the default entries are repeated:
++
++```json
++{
++  "standby_start_phrases": [
++    "hey jarvis",
++    "jarvis start listening",
++    "hey jarvis start listening",
++    "start listening"
++  ],
++  "standby_commands": [
++    "scroll_down",
++    "scroll_down_little",
++    "scroll_down_lot",
++    "scroll_up",
++    "scroll_up_little",
++    "scroll_up_lot",
++    "new_tab",
++    "switch_window",
++    "stop"
++  ]
++}
++```
++
+ ## Tuning checklist
+ 
+ 1. Run `python voice\scripts\history_peek.py --last 300` from the root of this repository. It reads a
+@@ -209,9 +289,10 @@ Turn off the swallowing, so that anything that is not a command is pasted:
+ 
+ If the file is not valid JSON, or a key has the wrong type (for example `"send_relaxed": "yes"`), Handy logs
+ one warning with the error (and its line and column, never the file's contents) and uses the defaults until
+-the file changes. The same happens for a Jarvis command or key name that does not exist, a number out of range,
+-or one phrase listed for two different commands (or two different keys). Empty phrases, or phrases that are
+-only punctuation, are ignored.
++the file changes. The same happens for a command or key name that does not exist, a number out of range, one
++phrase listed for two different commands (or two different keys), or one phrase in both
++`standby_start_phrases` and `standby_pause_phrases`. Empty phrases, or phrases that are only punctuation, are
++ignored.
+ 
+ ## Restoring the defaults
+ 
+diff --git a/voice/rules-engine/src/jarvis.rs b/voice/rules-engine/src/jarvis.rs
+index ed811171..3dee588c 100644
+--- a/voice/rules-engine/src/jarvis.rs
++++ b/voice/rules-engine/src/jarvis.rs
+@@ -393,7 +393,7 @@ pub(crate) fn read_rules_file(obj: &Map<String, Value>, cfg: &mut Config) -> Res
+     check_unique("jarvis_keys", &cfg.jarvis_keys)
+ }
+ 
+-fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
++pub(crate) fn whole_number(key: &str, v: &Value, min: u32, max: u32) -> Result<u32, String> {
+     v.as_u64()
+         .and_then(|n| u32::try_from(n).ok())
+         .filter(|n| (min..=max).contains(n))
+@@ -524,13 +524,25 @@ pub(crate) fn words(text: &str) -> Vec<String> {
+         .collect()
+ }
+ 
++/// What the word `jarvis` in a phrase matches: itself and every alias.
++fn names(cfg: &Config) -> Vec<Vec<String>> {
++    std::iter::once(vec![NAME.to_string()])
++        .chain(cfg.jarvis_name_aliases.iter().map(|a| words(a)))
++        .filter(|n| !n.is_empty())
++        .collect()
++}
++
++/// Whether `phrase` covers all of `input`, with `jarvis` in it matching any
++/// alias. An empty phrase never does.
++pub(crate) fn is_whole(phrase: &str, input: &[String], cfg: &Config) -> bool {
++    let pattern = words(phrase);
++    !pattern.is_empty() && prefix_lens(&pattern, input, &names(cfg)).contains(&input.len())
++}
++
+ /// How many of the first `input` words the longest matching wake phrase
+ /// covers, if any.
+ fn wake_len(input: &[String], cfg: &Config) -> Option<usize> {
+-    let names: Vec<Vec<String>> = std::iter::once(vec![NAME.to_string()])
+-        .chain(cfg.jarvis_name_aliases.iter().map(|a| words(a)))
+-        .filter(|n| !n.is_empty())
+-        .collect();
++    let names = names(cfg);
+     cfg.jarvis_wake_phrases
+         .iter()
+         .map(|p| words(p))
+@@ -562,7 +574,7 @@ fn prefix_lens(pattern: &[String], input: &[String], names: &[Vec<String>]) -> V
+ }
+ 
+ /// The word count of the longest phrase in `phrases` that ends `rest`.
+-fn longest_suffix(rest: &[String], phrases: &[String]) -> Option<usize> {
++pub(crate) fn longest_suffix(rest: &[String], phrases: &[String]) -> Option<usize> {
+     phrases
+         .iter()
+         .map(|p| words(p))
+diff --git a/voice/rules-engine/src/lib.rs b/voice/rules-engine/src/lib.rs
+index e66ae686..c28067f9 100644
+--- a/voice/rules-engine/src/lib.rs
++++ b/voice/rules-engine/src/lib.rs
+@@ -40,14 +40,17 @@
+ //!
+ //! Jarvis voice commands ("Jarvis, scroll down") are recognized by a separate
+ //! function, `parse_command`, which the caller asks before `process()`; see
+-//! the `jarvis` module.
++//! the `jarvis` module. `parse_standby` does the same for hands-free standby;
++//! see the `standby` module.
+ 
+ mod jarvis;
++mod standby;
+ 
+ pub use jarvis::{
+     parse_command, Action, CommandId, CommandOutput, CommandParse, KeyId, RateLimit,
+     ScrollNotches, UnmatchedPolicy,
+ };
++pub use standby::{parse_standby, StandbyParse};
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Output {
+@@ -158,6 +161,34 @@ pub struct Config {
+     pub jarvis_confirm_timeout_ms: u32,
+     /// Replies that confirm a pending action (used by the app, v1.2).
+     pub jarvis_confirm_words: Vec<String>,
++    /// Whole utterances that start a session from standby. Empty: no voice
++    /// starts.
++    pub standby_start_phrases: Vec<String>,
++    /// Whole utterances that pause standby.
++    pub standby_pause_phrases: Vec<String>,
++    /// Commands that may run directly in standby (checked by the app).
++    pub standby_commands: Vec<CommandId>,
++    /// Keys "press <key>" may send directly in standby (checked by the app).
++    pub standby_keys: Vec<KeyId>,
++    // The rest of the standby keys are used by the app only.
++    /// Silence after speech that ends a standby utterance.
++    pub standby_silence_ms: u32,
++    /// Standby utterances with less voice than this are dropped.
++    pub standby_min_speech_ms: u32,
++    /// Longer utterances are dropped without being transcribed.
++    pub standby_max_utterance_ms: u32,
++    pub standby_max_transcriptions_per_min: u32,
++    /// The first pause after the limit above is reached; it doubles.
++    pub standby_backoff_s: u32,
++    pub standby_pause_on_battery: bool,
++    pub standby_pause_when_mic_busy: bool,
++    pub standby_pause_fullscreen: bool,
++    /// Pause after this many hours with no wake; 0 is off.
++    pub standby_max_hours: u32,
++    /// Allow Enter after a paste in voice-started sessions.
++    pub standby_session_send: bool,
++    /// End a voice-started session after this long with no speech; 0 is off.
++    pub standby_session_idle_timeout_s: u32,
+ }
+ 
+ /// A whole-phrase text correction: every `from` (ASCII case-insensitive, not
+@@ -204,6 +235,21 @@ impl Default for Config {
+             },
+             jarvis_confirm_timeout_ms: 5000,
+             jarvis_confirm_words: strings(&["yes", "confirm", "do it"]),
++            standby_start_phrases: standby::default_start_phrases(),
++            standby_pause_phrases: standby::default_pause_phrases(),
++            standby_commands: standby::default_commands(),
++            standby_keys: standby::default_keys(),
++            standby_silence_ms: 800,
++            standby_min_speech_ms: 300,
++            standby_max_utterance_ms: 4500,
++            standby_max_transcriptions_per_min: 20,
++            standby_backoff_s: 60,
++            standby_pause_on_battery: false,
++            standby_pause_when_mic_busy: true,
++            standby_pause_fullscreen: true,
++            standby_max_hours: 0,
++            standby_session_send: false,
++            standby_session_idle_timeout_s: 300,
+         }
+     }
+ }
+@@ -213,7 +259,7 @@ impl Config {
+     /// `send_exact_aliases`, `send_final_aliases`, `send_phrases`,
+     /// `send_blocked_prev`, `stop_phrases` (lists of strings), `send_relaxed`
+     /// (bool), `replacements` (a list of `{"from": ..., "to": ...}`) and the
+-    /// `jarvis_*` keys (see `docs/RULES-FILE.md`).
++    /// `jarvis_*` and `standby_*` keys (see `docs/RULES-FILE.md`).
+     /// Missing keys keep their defaults and unknown keys are ignored. Invalid
+     /// JSON or a key of the wrong type is an error; the message names the
+     /// problem (and a line and column), never the file's values.
+@@ -244,6 +290,7 @@ impl Config {
+             cfg.replacements = replacement_list(v)?;
+         }
+         jarvis::read_rules_file(obj, &mut cfg)?;
++        standby::read_rules_file(obj, &mut cfg)?;
+         Ok(cfg)
+     }
+ }
+diff --git a/voice/rules-engine/src/standby.rs b/voice/rules-engine/src/standby.rs
+new file mode 100644
+index 00000000..6b12876e
+--- /dev/null
++++ b/voice/rules-engine/src/standby.rs
+@@ -0,0 +1,223 @@
++//! What an utterance means in hands-free standby, when nobody is dictating:
++//! "Hey Jarvis" starts a session, "Jarvis, stop listening" pauses standby, and
++//! a full Jarvis command runs directly. Everything else is discarded. This
++//! module only recognizes; the app acts. No I/O and no OS code.
++//!
++//! Matching is the exact word matching of the `jarvis` module:
++//!
++//! 1. A `standby_start_phrases` or `standby_pause_phrases` entry must be the
++//!    **whole** utterance, apart from one trailing `jarvis_polite_words` entry.
++//!    The word `jarvis` in it also matches any `jarvis_name_aliases` entry.
++//!    These win over an arm and over a wake phrase alone.
++//! 2. Otherwise `parse_command` decides, without its session stop phrases.
++//!    What it calls dictation is discarded, because standby never pastes.
++
++use crate::jarvis::{is_whole, longest_suffix, whole_number, words};
++use crate::{parse_command, string_list, strings, Action, CommandId, CommandParse, Config, KeyId};
++use serde_json::{Map, Value};
++
++/// The result of `parse_standby`. It never carries any of the words.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum StandbyParse {
++    /// A start phrase ("Hey Jarvis"): start a dictation session.
++    StartSession,
++    /// A pause phrase ("Jarvis, stop listening"): close the microphone.
++    PauseStandby,
++    /// Another wake phrase alone ("Jarvis"): arm the next utterance.
++    Arm,
++    /// A known command. The app still checks it against `standby_commands`
++    /// and `standby_keys`.
++    Command(Action),
++    /// A wake phrase (or an arm) and a few words that match nothing.
++    Unmatched,
++    /// Not meant for Handy: forget it.
++    Discard,
++}
++
++pub(crate) fn default_start_phrases() -> Vec<String> {
++    strings(&[
++        "hey jarvis",
++        "jarvis start listening",
++        "hey jarvis start listening",
++    ])
++}
++
++pub(crate) fn default_pause_phrases() -> Vec<String> {
++    strings(&["jarvis stop listening", "hey jarvis stop listening"])
++}
++
++/// The safe set: nothing here closes, sends or edits anything. In the order of
++/// `CommandId::ALL`, as a rules file's list is sorted.
++pub(crate) fn default_commands() -> Vec<CommandId> {
++    vec![
++        CommandId::ScrollDown,
++        CommandId::ScrollDownLittle,
++        CommandId::ScrollDownLot,
++        CommandId::ScrollUp,
++        CommandId::ScrollUpLittle,
++        CommandId::ScrollUpLot,
++        CommandId::SwitchWindow,
++        CommandId::Stop,
++    ]
++}
++
++pub(crate) fn default_keys() -> Vec<KeyId> {
++    vec![
++        KeyId::Up,
++        KeyId::Down,
++        KeyId::Left,
++        KeyId::Right,
++        KeyId::Home,
++        KeyId::End,
++        KeyId::PageUp,
++        KeyId::PageDown,
++    ]
++}
++
++/// Reads the standby keys of a rules file into `cfg`. Every key is optional; a
++/// list replaces its default. A wrong type, a number out of range, an unknown
++/// command or key name, or one phrase in both the start and the pause list is
++/// an error. Messages never quote the file's values.
++pub(crate) fn read_rules_file(obj: &Map<String, Value>, cfg: &mut Config) -> Result<(), String> {
++    for (key, field) in [
++        ("standby_start_phrases", &mut cfg.standby_start_phrases),
++        ("standby_pause_phrases", &mut cfg.standby_pause_phrases),
++    ] {
++        if let Some(v) = obj.get(key) {
++            *field = string_list(key, v)?;
++        }
++    }
++    if let Some(v) = obj.get("standby_commands") {
++        cfg.standby_commands = name_list(
++            "standby_commands",
++            v,
++            CommandId::from_id,
++            &CommandId::ALL.map(CommandId::id),
++        )?;
++    }
++    if let Some(v) = obj.get("standby_keys") {
++        cfg.standby_keys = name_list(
++            "standby_keys",
++            v,
++            KeyId::from_id,
++            &KeyId::ALL.map(KeyId::id),
++        )?;
++    }
++    for (key, field, min, max) in [
++        // Above the voice detector's 450 ms hangover, which is part of it.
++        ("standby_silence_ms", &mut cfg.standby_silence_ms, 500, 5000),
++        (
++            "standby_min_speech_ms",
++            &mut cfg.standby_min_speech_ms,
++            0,
++            1000,
++        ),
++        (
++            "standby_max_utterance_ms",
++            &mut cfg.standby_max_utterance_ms,
++            1000,
++            15_000,
++        ),
++        (
++            "standby_max_transcriptions_per_min",
++            &mut cfg.standby_max_transcriptions_per_min,
++            1,
++            60,
++        ),
++        ("standby_backoff_s", &mut cfg.standby_backoff_s, 1, 600),
++        ("standby_max_hours", &mut cfg.standby_max_hours, 0, 168),
++        (
++            "standby_session_idle_timeout_s",
++            &mut cfg.standby_session_idle_timeout_s,
++            0,
++            86_400,
++        ),
++    ] {
++        if let Some(v) = obj.get(key) {
++            *field = whole_number(key, v, min, max)?;
++        }
++    }
++    for (key, field) in [
++        (
++            "standby_pause_on_battery",
++            &mut cfg.standby_pause_on_battery,
++        ),
++        (
++            "standby_pause_when_mic_busy",
++            &mut cfg.standby_pause_when_mic_busy,
++        ),
++        (
++            "standby_pause_fullscreen",
++            &mut cfg.standby_pause_fullscreen,
++        ),
++        ("standby_session_send", &mut cfg.standby_session_send),
++    ] {
++        if let Some(v) = obj.get(key) {
++            *field = v
++                .as_bool()
++                .ok_or_else(|| format!("{key} must be true or false"))?;
++        }
++    }
++    let pause: Vec<_> = cfg.standby_pause_phrases.iter().map(|p| words(p)).collect();
++    let in_both = |p: &String| {
++        let w = words(p);
++        !w.is_empty() && pause.contains(&w)
++    };
++    if cfg.standby_start_phrases.iter().any(in_both) {
++        return Err(
++            "standby_start_phrases and standby_pause_phrases list the same phrase".to_string(),
++        );
++    }
++    Ok(())
++}
++
++/// A list of known names, sorted and without repeats, so a file's order does
++/// not matter.
++fn name_list<T: Copy + Ord>(
++    key: &str,
++    v: &Value,
++    from_id: fn(&str) -> Option<T>,
++    names: &[&str],
++) -> Result<Vec<T>, String> {
++    let mut list = string_list(key, v)?
++        .iter()
++        .map(|name| from_id(name))
++        .collect::<Option<Vec<T>>>()
++        .ok_or_else(|| format!("{key} has an unknown name; allowed: {}", names.join(", ")))?;
++    list.sort();
++    list.dedup();
++    Ok(list)
++}
++
++/// What `input` means in standby. `armed`: it follows a wake phrase alone
++/// (`Arm`) closely enough to be a command without one; the caller keeps that
++/// state and its time limit. Does not look at `standby_enabled` or
++/// `jarvis_enabled` (app settings): with Jarvis commands off, the caller
++/// ignores `Arm`, `Command` and `Unmatched`.
++pub fn parse_standby(input: &str, cfg: &Config, armed: bool) -> StandbyParse {
++    let all = words(input);
++    let polite = longest_suffix(&all, &cfg.jarvis_polite_words).unwrap_or(0);
++    let plain = &all[..all.len() - polite];
++    let heard = |phrases: &[String]| {
++        phrases
++            .iter()
++            .any(|p| is_whole(p, &all, cfg) || is_whole(p, plain, cfg))
++    };
++    if heard(&cfg.standby_start_phrases) {
++        return StandbyParse::StartSession;
++    }
++    if heard(&cfg.standby_pause_phrases) {
++        return StandbyParse::PauseStandby;
++    }
++    // There is no session to end here, so "stop listening" is two plain words.
++    let cfg = Config {
++        enable_control: false,
++        ..cfg.clone()
++    };
++    match parse_command(input, &cfg, armed).parse {
++        CommandParse::WakeOnly => StandbyParse::Arm,
++        CommandParse::Command(action) => StandbyParse::Command(action),
++        CommandParse::Unmatched => StandbyParse::Unmatched,
++        CommandParse::NotCommand => StandbyParse::Discard,
++    }
++}
+diff --git a/voice/rules-engine/tests/rules.rs b/voice/rules-engine/tests/rules.rs
+index 133ab893..6137d4eb 100644
+--- a/voice/rules-engine/tests/rules.rs
++++ b/voice/rules-engine/tests/rules.rs
+@@ -445,7 +445,7 @@ fn doc_json_blocks() -> Vec<&'static str> {
+ }
+ #[test] fn rules_file_doc_example_is_the_defaults() {
+     let blocks = doc_json_blocks();
+-    assert_eq!(blocks.len(), 5);
++    assert_eq!(blocks.len(), 6);
+     assert_eq!(json(blocks[0]), Config::default());
+     assert!(blocks[0].contains("\"jarvis_commands\"") && blocks[0].contains("\"jarvis_rate_limit\""));
+     // The "mishearing a lone send" example adds seven and 7 back.
+@@ -461,6 +461,15 @@ fn doc_json_blocks() -> Vec<&'static str> {
+     assert_eq!(parse_command("Jarvis cancel", &c, false).parse, CommandParse::Command(Action::Stop));
+     assert_eq!(parse_command("Jarvis scroll down", &c, false).parse, CommandParse::Unmatched);
+     assert_eq!(parse_command("Jarvis press entre", &json(blocks[4]), false).parse, CommandParse::NotCommand);
++    // The standby example: a bare start phrase, and one more direct command.
++    use voice_rules::{parse_standby, CommandId, StandbyParse};
++    let c = json(blocks[5]);
++    assert_eq!(parse_standby("Start listening.", &c, false), StandbyParse::StartSession);
++    assert_eq!(parse_standby("Hey Jarvis", &c, false), StandbyParse::StartSession);
++    let mut commands = Config::default().standby_commands;
++    commands.push(CommandId::NewTab);
++    commands.sort();
++    assert_eq!(c.standby_commands, commands);
+ }
+ 
+ // ---- diagnostics: why a "send"-like ending did not send (reason codes only)
+diff --git a/voice/rules-engine/tests/standby.rs b/voice/rules-engine/tests/standby.rs
+new file mode 100644
+index 00000000..a131db71
+--- /dev/null
++++ b/voice/rules-engine/tests/standby.rs
+@@ -0,0 +1,429 @@
++// Hands-free standby: design note voice/docs/design/standby-wake.md, sections
++// 1.4, 9.2 and 10.1. The keys are at their defaults unless a test says so.
++use voice_rules::StandbyParse::{
++    self, Arm, Command, Discard, PauseStandby, StartSession, Unmatched,
++};
++use voice_rules::{
++    parse_command, parse_standby, process, Action, CommandId, CommandParse, Config, KeyId,
++    UnmatchedPolicy,
++};
++
++const fn scroll(notches: i32) -> StandbyParse {
++    Command(Action::Scroll { notches })
++}
++
++fn check(cfg: &Config, armed: bool, cases: &[(&str, StandbyParse)]) {
++    for (input, want) in cases {
++        let got = parse_standby(input, cfg, armed);
++        assert_eq!(got, *want, "input: {input:?}, armed: {armed}");
++    }
++}
++
++fn json(s: &str) -> Config {
++    Config::from_json(s).unwrap_or_else(|e| panic!("{s}: {e}"))
++}
++
++fn json_err(s: &str) -> String {
++    match Config::from_json(s) {
++        Ok(_) => panic!("expected an error: {s}"),
++        Err(e) => e,
++    }
++}
++
++#[test]
++fn start_phrases() {
++    for armed in [false, true] {
++        check(
++            &Config::default(),
++            armed,
++            &[
++                ("Hey Jarvis", StartSession),
++                ("hey jarvis.", StartSession),
++                ("Hey, Jarvis!", StartSession),
++                ("Hey Jarvis please", StartSession),
++                ("Jarvis start listening", StartSession),
++                ("Hey Jarvis, start listening.", StartSession),
++            ],
++        );
++    }
++}
++
++#[test]
++fn a_bare_start_listening_is_opt_in() {
++    let mut c = Config::default();
++    check(&c, false, &[("start listening", Discard)]);
++    c.standby_start_phrases.push("start listening".into());
++    check(&c, false, &[("Start listening.", StartSession)]);
++}
++
++#[test]
++fn pause_phrases() {
++    check(
++        &Config::default(),
++        false,
++        &[
++            ("Jarvis, stop listening.", PauseStandby),
++            ("Hey Jarvis stop listening", PauseStandby),
++            ("Jarvis stop listening please", PauseStandby),
++            // No wake word: ordinary speech.
++            ("stop listening", Discard),
++        ],
++    );
++}
++
++// `enable_control` is for sessions: it must not eat the pause phrase or split
++// a trailing "stop listening" off a command.
++#[test]
++fn a_session_config_parses_the_same() {
++    let session = Config {
++        enable_control: true,
++        ..Config::default()
++    };
++    for cfg in [&Config::default(), &session] {
++        check(
++            cfg,
++            false,
++            &[
++                ("Jarvis, stop listening.", PauseStandby),
++                ("stop listening", Discard),
++                ("Jarvis scroll down. Stop listening.", Unmatched),
++            ],
++        );
++    }
++}
++
++#[test]
++fn arming() {
++    check(
++        &Config::default(),
++        false,
++        &[
++            ("Jarvis", Arm),
++            ("OK Jarvis", Arm),
++            ("Hi Jarvis.", Arm),
++            ("Jarvis please", Arm),
++        ],
++    );
++    check(
++        &Config::default(),
++        true,
++        &[
++            ("scroll down", scroll(5)),
++            // A start phrase wins over the arm, and so does a pause phrase.
++            ("hey jarvis", StartSession),
++            ("Jarvis stop listening", PauseStandby),
++            ("Jarvis", Arm),
++            ("thanks", Unmatched),
++            ("this is a normal sentence", Discard),
++            ("", Discard),
++        ],
++    );
++}
++
++#[test]
++fn commands() {
++    check(
++        &Config::default(),
++        false,
++        &[
++            ("Jarvis scroll down", scroll(5)),
++            ("Hey Jarvis scroll down", scroll(5)),
++            ("Jarvis, stop.", Command(Action::Stop)),
++            (
++                "Jarvis press page down",
++                Command(Action::Press(KeyId::PageDown)),
++            ),
++            // Outside the safe set, but that is the app's decision.
++            ("Jarvis close tab", Command(Action::CloseTab)),
++        ],
++    );
++}
++
++#[test]
++fn unmatched_and_discarded() {
++    check(
++        &Config::default(),
++        false,
++        &[
++            ("Hey Jarvis how are you", Unmatched),
++            ("Hey Jarvis what is the weather like today", Discard),
++            ("Hey Jarvis, take a note: buy milk", Discard),
++            ("I said hey Jarvis to my phone", Discard),
++            ("Hey Travis", Discard),
++            ("scroll down", Discard),
++            ("", Discard),
++            ("...", Discard),
++        ],
++    );
++    let paste = Config {
++        jarvis_unmatched: UnmatchedPolicy::Paste,
++        ..Config::default()
++    };
++    // "Paste" means dictation, and standby never pastes.
++    check(&paste, false, &[("Hey Jarvis how are you", Discard)]);
++}
++
++#[test]
++fn aliases_count_in_start_and_pause_phrases() {
++    let c = json(r#"{"jarvis_name_aliases": ["travis"]}"#);
++    check(
++        &c,
++        false,
++        &[
++            ("Hey Travis", StartSession),
++            ("Travis, stop listening", PauseStandby),
++            ("Travis", Arm),
++            ("Hey Jarvis", StartSession),
++        ],
++    );
++}
++
++#[test]
++fn empty_lists_and_empty_phrases() {
++    let c = json(r#"{"standby_start_phrases": []}"#);
++    check(
++        &c,
++        false,
++        &[
++            ("Hey Jarvis", Arm),
++            ("Jarvis start listening", Unmatched),
++            ("Jarvis stop listening", PauseStandby),
++        ],
++    );
++    // Empty and punctuation-only phrases never match, and are in no conflict.
++    let c = json(r#"{"standby_start_phrases": ["", "..."], "standby_pause_phrases": ["", "!"]}"#);
++    check(
++        &c,
++        false,
++        &[
++            ("", Discard),
++            ("...", Discard),
++            ("please", Discard),
++            ("Jarvis stop listening", Unmatched),
++        ],
++    );
++}
++
++#[test]
++fn a_phrase_that_ends_in_a_polite_word_still_matches() {
++    let c = json(r#"{"standby_start_phrases": ["listen please"]}"#);
++    check(
++        &c,
++        false,
++        &[("Listen, please.", StartSession), ("listen", Discard)],
++    );
++}
++
++#[test]
++fn defaults() {
++    let d = Config::default();
++    assert_eq!(
++        d.standby_commands,
++        [
++            CommandId::ScrollDown,
++            CommandId::ScrollDownLittle,
++            CommandId::ScrollDownLot,
++            CommandId::ScrollUp,
++            CommandId::ScrollUpLittle,
++            CommandId::ScrollUpLot,
++            CommandId::SwitchWindow,
++            CommandId::Stop,
++        ]
++    );
++    for key in [
++        KeyId::Enter,
++        KeyId::Escape,
++        KeyId::Tab,
++        KeyId::Space,
++        KeyId::Backspace,
++        KeyId::Delete,
++    ] {
++        assert!(!d.standby_keys.contains(&key), "{key:?}");
++    }
++    assert_eq!(d.standby_keys.len(), 8);
++    assert_eq!(
++        (
++            d.standby_silence_ms,
++            d.standby_min_speech_ms,
++            d.standby_max_utterance_ms
++        ),
++        (800, 300, 4500)
++    );
++    assert_eq!(
++        (d.standby_max_transcriptions_per_min, d.standby_backoff_s),
++        (20, 60)
++    );
++    assert!(!d.standby_pause_on_battery);
++    assert!(d.standby_pause_when_mic_busy);
++    assert!(d.standby_pause_fullscreen);
++    assert_eq!(d.standby_max_hours, 0);
++    assert!(!d.standby_session_send);
++    assert_eq!(d.standby_session_idle_timeout_s, 300);
++}
++
++#[test]
++fn an_old_file_gets_the_defaults() {
++    assert_eq!(json("{}"), Config::default());
++    // Unknown keys are ignored: the file can never turn standby on.
++    assert_eq!(json(r#"{"standby_enabled": true}"#), Config::default());
++    let old = json(r#"{"jarvis_arm_seconds": 6}"#);
++    assert_eq!(
++        old,
++        Config {
++            jarvis_arm_seconds: 6,
++            ..Config::default()
++        }
++    );
++}
++
++#[test]
++fn file_reads_every_key() {
++    let c = json(
++        r#"{
++        "standby_start_phrases": ["computer"],
++        "standby_pause_phrases": ["go to sleep"],
++        "standby_commands": ["stop", "new_tab", "stop"],
++        "standby_keys": ["space", "enter"],
++        "standby_silence_ms": 700,
++        "standby_min_speech_ms": 200,
++        "standby_max_utterance_ms": 6000,
++        "standby_max_transcriptions_per_min": 10,
++        "standby_backoff_s": 30,
++        "standby_pause_on_battery": true,
++        "standby_pause_when_mic_busy": false,
++        "standby_pause_fullscreen": false,
++        "standby_max_hours": 8,
++        "standby_session_send": true,
++        "standby_session_idle_timeout_s": 0
++    }"#,
++    );
++    let want = Config {
++        standby_start_phrases: vec!["computer".into()],
++        standby_pause_phrases: vec!["go to sleep".into()],
++        // Sorted, without repeats.
++        standby_commands: vec![CommandId::NewTab, CommandId::Stop],
++        standby_keys: vec![KeyId::Enter, KeyId::Space],
++        standby_silence_ms: 700,
++        standby_min_speech_ms: 200,
++        standby_max_utterance_ms: 6000,
++        standby_max_transcriptions_per_min: 10,
++        standby_backoff_s: 30,
++        standby_pause_on_battery: true,
++        standby_pause_when_mic_busy: false,
++        standby_pause_fullscreen: false,
++        standby_max_hours: 8,
++        standby_session_send: true,
++        standby_session_idle_timeout_s: 0,
++        ..Config::default()
++    };
++    assert_eq!(c, want);
++    check(
++        &c,
++        false,
++        &[
++            ("Computer.", StartSession),
++            ("Go to sleep.", PauseStandby),
++            ("Hey Jarvis", Arm),
++        ],
++    );
++}
++
++#[test]
++fn numbers_out_of_range_are_errors() {
++    for (key, min, max) in [
++        ("standby_silence_ms", 500, 5000),
++        ("standby_min_speech_ms", 0, 1000),
++        ("standby_max_utterance_ms", 1000, 15_000),
++        ("standby_max_transcriptions_per_min", 1, 60),
++        ("standby_backoff_s", 1, 600),
++        ("standby_max_hours", 0, 168),
++        ("standby_session_idle_timeout_s", 0, 86_400),
++    ] {
++        for ok in [min, max] {
++            json(&format!("{{\"{key}\": {ok}}}"));
++        }
++        let want = format!("{key} must be a whole number from {min} to {max}");
++        for bad in [
++            (min - 1).to_string(),
++            (max + 1).to_string(),
++            "\"1\"".to_string(),
++            "700.5".to_string(),
++            "true".to_string(),
++        ] {
++            assert_eq!(json_err(&format!("{{\"{key}\": {bad}}}")), want, "{bad}");
++        }
++    }
++}
++
++#[test]
++fn wrong_types_and_unknown_names_are_errors() {
++    for key in [
++        "standby_pause_on_battery",
++        "standby_pause_when_mic_busy",
++        "standby_pause_fullscreen",
++        "standby_session_send",
++    ] {
++        for bad in ["1", "\"yes\"", "null"] {
++            let e = json_err(&format!("{{\"{key}\": {bad}}}"));
++            assert_eq!(e, format!("{key} must be true or false"));
++        }
++    }
++    for key in [
++        "standby_start_phrases",
++        "standby_pause_phrases",
++        "standby_commands",
++        "standby_keys",
++    ] {
++        for bad in ["\"stop\"", "[1]", "{\"stop\": true}"] {
++            let e = json_err(&format!("{{\"{key}\": {bad}}}"));
++            assert_eq!(e, format!("{key} must be a list of strings"));
++        }
++    }
++    for key in ["standby_commands", "standby_keys"] {
++        let e = json_err(&format!("{{\"{key}\": [\"secret_name\"]}}"));
++        assert!(
++            e.starts_with(&format!("{key} has an unknown name; allowed: ")),
++            "{e}"
++        );
++        assert!(!e.contains("secret"), "never the file's values: {e}");
++    }
++}
++
++#[test]
++fn one_phrase_in_both_lists_is_an_error() {
++    for s in [
++        r#"{"standby_start_phrases": ["secret words"], "standby_pause_phrases": ["Secret, words!"]}"#,
++        // Against the other list's defaults, too.
++        r#"{"standby_start_phrases": ["jarvis stop listening"]}"#,
++        r#"{"standby_pause_phrases": ["hey jarvis"]}"#,
++    ] {
++        assert_eq!(
++            json_err(s),
++            "standby_start_phrases and standby_pause_phrases list the same phrase",
++            "{s}"
++        );
++    }
++    // Twice in one list is harmless.
++    json(r#"{"standby_start_phrases": ["hey jarvis", "Hey Jarvis."]}"#);
++}
++
++#[test]
++fn dictation_and_commands_ignore_the_standby_keys() {
++    let c = json(
++        r#"{"standby_start_phrases": ["take a note"], "standby_commands": [], "standby_keys": []}"#,
++    );
++    for cfg in [&Config::default(), &c] {
++        for input in ["Hey Jarvis", "Take a note.", "Jarvis start listening"] {
++            let out = process(input, cfg);
++            assert_eq!((out.text.as_str(), out.changed), (input, false));
++        }
++        assert_eq!(
++            parse_command("Hey Jarvis", cfg, false).parse,
++            CommandParse::WakeOnly
++        );
++        assert_eq!(
++            parse_command("Jarvis close tab", cfg, false).parse,
++            CommandParse::Command(Action::CloseTab)
++        );
++    }
++}
+-- 
+2.48.1.windows.1
+

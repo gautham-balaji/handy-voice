@@ -1,7 +1,7 @@
 From b6ad8cd68420771ebc59be6b234b9c8b06a0caa1 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 22:17:32 +0530
-Subject: [PATCH 17/31] feat: move the rules engine into the fork
+Subject: [PATCH 17/53] feat: move the rules engine into the fork
 
 The engine was a path dependency outside the checkout (../../rules-engine),
 so a clone of the fork alone could not build. It now lives in

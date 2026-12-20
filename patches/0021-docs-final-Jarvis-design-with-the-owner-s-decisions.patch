@@ -1,7 +1,7 @@
 From 5d9357b9e5639d502cdda096e8b972d0fba6f642 Mon Sep 17 00:00:00 2001
 From: Gautham Balaji <94360380+gautham-balaji@users.noreply.github.com>
 Date: Fri, 18 Dec 2026 23:32:02 +0530
-Subject: [PATCH 21/31] docs: final Jarvis design with the owner's decisions
+Subject: [PATCH 21/53] docs: final Jarvis design with the owner's decisions
 
 Record the answers to the open questions and apply them throughout: arming after a bare wake phrase, the unmatched-remainder word limit, wheel scrolling under the pointer, the per-action focus guard, the rate limits, stop and confirmation behaviour, and the hotkey guard. Split the implementation plan into a pure engine batch and an execution and wiring batch.
 ---
